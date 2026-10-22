@@ -2,97 +2,83 @@
 //  CornerShape.swift
 //  Notcher
 //
-//  Shape definitions for screen corner overlays
+//  The filled wedge that rounds off a screen corner.
+//
+//  Built by subtracting a continuously rounded corner from a square, so the
+//  curve is the same squircle macOS uses on windows rather than a circular arc.
+//
+//  Uses `Path.subtracting` rather than an even-odd fill of two overlaid paths:
+//  the subtracting rectangle extends past this square, and even-odd would render
+//  that overflow as filled instead of removing it.
 //
 
 import SwiftUI
 
-enum CornerPosition: CaseIterable {
-    case topLeft
-    case topRight
-    case bottomLeft
-    case bottomRight
-}
-
 struct CornerShape: Shape {
-    let position: CornerPosition
+    let corner: ScreenCorner
 
     func path(in rect: CGRect) -> Path {
-        var path = Path()
+        let radius = min(rect.width, rect.height)
 
-        // Fill the entire rect, then cut out a quarter circle from the inner corner
-        switch position {
+        // Stands in for the screen content, extended far enough that only its
+        // one rounded corner falls inside the wedge square.
+        let overshoot = radius * 4
+        let screenArea: CGRect
+        let rounded: UnevenRoundedRectangle
+
+        switch corner {
         case .topLeft:
-            // Quarter circle cut from bottom-right corner of rect (toward screen center)
-            // Arc center at bottom-right of rect
-            path.move(to: CGPoint(x: rect.minX, y: rect.maxY))
-            path.addLine(to: CGPoint(x: rect.minX, y: rect.minY))
-            path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
-            path.addArc(
-                center: CGPoint(x: rect.maxX, y: rect.maxY),
-                radius: rect.width,
-                startAngle: .degrees(270),
-                endAngle: .degrees(180),
-                clockwise: true
+            screenArea = CGRect(x: rect.minX, y: rect.minY, width: overshoot, height: overshoot)
+            rounded = UnevenRoundedRectangle(
+                topLeadingRadius: radius,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: 0,
+                style: .continuous
             )
-            path.closeSubpath()
 
         case .topRight:
-            // Quarter circle cut from bottom-left corner of rect (toward screen center)
-            // Arc center at bottom-left of rect
-            path.move(to: CGPoint(x: rect.maxX, y: rect.maxY))
-            path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
-            path.addLine(to: CGPoint(x: rect.minX, y: rect.minY))
-            path.addArc(
-                center: CGPoint(x: rect.minX, y: rect.maxY),
-                radius: rect.width,
-                startAngle: .degrees(270),
-                endAngle: .degrees(0),
-                clockwise: false
+            screenArea = CGRect(x: rect.maxX - overshoot, y: rect.minY, width: overshoot, height: overshoot)
+            rounded = UnevenRoundedRectangle(
+                topLeadingRadius: 0,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: radius,
+                style: .continuous
             )
-            path.closeSubpath()
 
         case .bottomLeft:
-            // Quarter circle cut from top-right corner of rect (toward screen center)
-            // Arc center at top-right of rect
-            path.move(to: CGPoint(x: rect.minX, y: rect.minY))
-            path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
-            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
-            path.addArc(
-                center: CGPoint(x: rect.maxX, y: rect.minY),
-                radius: rect.width,
-                startAngle: .degrees(90),
-                endAngle: .degrees(180),
-                clockwise: false
+            screenArea = CGRect(x: rect.minX, y: rect.maxY - overshoot, width: overshoot, height: overshoot)
+            rounded = UnevenRoundedRectangle(
+                topLeadingRadius: 0,
+                bottomLeadingRadius: radius,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: 0,
+                style: .continuous
             )
-            path.closeSubpath()
 
         case .bottomRight:
-            // Quarter circle cut from top-left corner of rect (toward screen center)
-            // Arc center at top-left of rect
-            path.move(to: CGPoint(x: rect.maxX, y: rect.minY))
-            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
-            path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
-            path.addArc(
-                center: CGPoint(x: rect.minX, y: rect.minY),
-                radius: rect.width,
-                startAngle: .degrees(90),
-                endAngle: .degrees(0),
-                clockwise: true
+            screenArea = CGRect(x: rect.maxX - overshoot, y: rect.maxY - overshoot, width: overshoot, height: overshoot)
+            rounded = UnevenRoundedRectangle(
+                topLeadingRadius: 0,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: radius,
+                topTrailingRadius: 0,
+                style: .continuous
             )
-            path.closeSubpath()
         }
 
-        return path
+        // Confined to `rect` by construction.
+        return Path(rect).subtracting(rounded.path(in: screenArea))
     }
 }
 
 struct CornerView: View {
-    let position: CornerPosition
+    let corner: ScreenCorner
     let size: CGFloat
 
     var body: some View {
-        CornerShape(position: position)
+        CornerShape(corner: corner)
             .fill(Color.black)
             .frame(width: size, height: size)
     }

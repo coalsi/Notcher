@@ -2,113 +2,84 @@
 //  NotchShapes.swift
 //  Notcher
 //
-//  Shared shape definitions for notch-style modules
+//  Shape definitions for the notch silhouette.
+//
+//  Corners use SwiftUI's `.continuous` style — the squircle macOS draws on
+//  windows — rather than circular arcs. The difference is not subtle at these
+//  sizes: a circular arc changes curvature abruptly where it meets the straight
+//  edge, so it reads as tighter and more pinched than a continuous corner of
+//  the same radius. Matching Apple means matching the curve, not just the number.
 //
 
 import SwiftUI
 
-/// Notch shape with concave ear curves at top corners
+/// The notch body: square at the top where it meets the bezel, continuously
+/// rounded at the bottom.
 struct NotchLiquidShape: Shape {
-    var earRadius: CGFloat = 10
-    var bottomCornerRadius: CGFloat = 14
+    var bottomCornerRadius: CGFloat = 16
 
     func path(in rect: CGRect) -> Path {
-        var path = Path()
+        // Never let the radius exceed what the box can hold, or the corners
+        // collapse into each other.
+        let radius = min(bottomCornerRadius, min(rect.width / 2, rect.height))
 
-        let w = rect.width
-        let h = rect.height
-        let er = earRadius
-        let bcr = bottomCornerRadius
-
-        // Start at bottom of left ear
-        path.move(to: CGPoint(x: 0, y: er))
-
-        // Left ear: CONCAVE curve
-        path.addArc(
-            center: CGPoint(x: 0, y: 0),
-            radius: er,
-            startAngle: Angle(degrees: 90),
-            endAngle: Angle(degrees: 0),
-            clockwise: false
+        return UnevenRoundedRectangle(
+            topLeadingRadius: 0,
+            bottomLeadingRadius: radius,
+            bottomTrailingRadius: radius,
+            topTrailingRadius: 0,
+            style: .continuous
         )
-
-        // Top edge
-        path.addLine(to: CGPoint(x: w - er, y: 0))
-
-        // Right ear: CONCAVE curve
-        path.addArc(
-            center: CGPoint(x: w, y: 0),
-            radius: er,
-            startAngle: Angle(degrees: 180),
-            endAngle: Angle(degrees: 90),
-            clockwise: false
-        )
-
-        // Right side
-        path.addLine(to: CGPoint(x: w, y: h - bcr))
-
-        // Bottom-right corner
-        path.addArc(
-            center: CGPoint(x: w - bcr, y: h - bcr),
-            radius: bcr,
-            startAngle: Angle(degrees: 0),
-            endAngle: Angle(degrees: 90),
-            clockwise: false
-        )
-
-        // Bottom edge
-        path.addLine(to: CGPoint(x: bcr, y: h))
-
-        // Bottom-left corner
-        path.addArc(
-            center: CGPoint(x: bcr, y: h - bcr),
-            radius: bcr,
-            startAngle: Angle(degrees: 90),
-            endAngle: Angle(degrees: 180),
-            clockwise: false
-        )
-
-        // Left side
-        path.addLine(to: CGPoint(x: 0, y: er))
-
-        path.closeSubpath()
-        return path
+        .path(in: rect)
     }
 }
 
-/// Ear shape for the corners of the notch
+/// The concave wedge just outside each top corner, blending the notch into the
+/// straight edge of the screen.
+///
+/// This curve is convex-inward — the inverse of a rounded corner — so it is
+/// built by subtracting a continuously rounded corner from a square.
+///
+/// The subtraction uses `Path.subtracting`, a true boolean operation, rather
+/// than overlaying the two paths and filling even-odd. The subtracting rectangle
+/// deliberately extends past this square, and an even-odd fill renders that
+/// overflow as filled — which painted a large black rectangle beside the notch.
 struct NotchEarShape: Shape {
     var isLeftSide: Bool = true
 
     func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let w = rect.width
-        let h = rect.height
+        let radius = min(rect.width, rect.height)
+
+        // The notch body's outer edge, extended well past the wedge so only its
+        // rounded corner intersects this square.
+        let overshoot = radius * 4
+        let cutout: CGRect
+        let rounded: UnevenRoundedRectangle
 
         if isLeftSide {
-            path.move(to: CGPoint(x: w, y: 0))
-            path.addLine(to: CGPoint(x: w, y: h))
-            path.addArc(
-                center: CGPoint(x: 0, y: h),
-                radius: w,
-                startAngle: Angle(degrees: 0),
-                endAngle: Angle(degrees: -90),
-                clockwise: true
+            // Wedge sits left of the notch; round its top-trailing corner.
+            cutout = CGRect(x: rect.maxX - overshoot, y: rect.minY, width: overshoot, height: overshoot)
+            rounded = UnevenRoundedRectangle(
+                topLeadingRadius: 0,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: radius,
+                style: .continuous
             )
-            path.closeSubpath()
         } else {
-            path.move(to: CGPoint(x: 0, y: 0))
-            path.addLine(to: CGPoint(x: 0, y: h))
-            path.addArc(
-                center: CGPoint(x: w, y: h),
-                radius: w,
-                startAngle: Angle(degrees: 180),
-                endAngle: Angle(degrees: 270),
-                clockwise: false
+            // Wedge sits right of the notch; round its top-leading corner.
+            cutout = CGRect(x: rect.minX, y: rect.minY, width: overshoot, height: overshoot)
+            rounded = UnevenRoundedRectangle(
+                topLeadingRadius: radius,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: 0,
+                style: .continuous
             )
-            path.closeSubpath()
         }
 
-        return path
+        // Confined to `rect` by construction, so nothing can spill outside the
+        // ear's frame.
+        return Path(rect).subtracting(rounded.path(in: cutout))
     }
 }

@@ -2,196 +2,221 @@
 //  ClaudeStatsView.swift
 //  Notcher
 //
-//  Content view showing Claude usage stats inside the notch
+//  The content rendered inside the Claude notch.
+//
+//  Each limit reads as a small column: heading, percentage, a bar filled to that
+//  percentage, and the countdown to reset. The bar's colour comes from the
+//  severity the API reports, so the notch agrees with claude.ai rather than
+//  applying its own thresholds.
 //
 
 import SwiftUI
-import AppKit
 
-// MARK: - Claude Brand Colors
+// MARK: - Palette
 
 extension Color {
-    /// Claude's signature coral/terracotta
     static let claudeCoral = Color(red: 0.85, green: 0.47, blue: 0.34)
-    /// Lighter coral for highlights
     static let claudeCoralLight = Color(red: 0.95, green: 0.60, blue: 0.45)
-    /// Warm beige/cream
     static let claudeBeige = Color(red: 0.96, green: 0.93, blue: 0.88)
-    /// Soft teal for low usage
     static let claudeTeal = Color(red: 0.45, green: 0.75, blue: 0.70)
-    /// Warning amber
     static let claudeAmber = Color(red: 0.95, green: 0.70, blue: 0.35)
-    /// Alert coral-red
     static let claudeAlert = Color(red: 0.90, green: 0.40, blue: 0.35)
 }
 
-/// Plan badge showing user's Claude plan
-struct ClaudeStatsPlanBadge: View {
-    let planName: String?
-    let fontSize: CGFloat
+// MARK: - Bar
+
+/// A thin capsule filled to `percent`.
+struct UsageBar: View {
+    let percent: Double
+    let color: Color
+    let width: CGFloat
+    let height: CGFloat
+
+    private var fraction: Double {
+        min(max(percent / 100, 0), 1)
+    }
 
     var body: some View {
-        Text(planName ?? "Claude")
-            .font(.system(size: fontSize, weight: .semibold, design: .rounded))
-            .foregroundStyle(
-                LinearGradient(
-                    colors: [.claudeCoralLight, .claudeCoral],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
+        ZStack(alignment: .leading) {
+            Capsule()
+                .fill(Color.claudeBeige.opacity(0.18))
+
+            Capsule()
+                .fill(color)
+                // A sliver of colour at very low percentages still reads as
+                // "started", where a hairline would look like an empty bar.
+                .frame(width: max(fraction * width, fraction > 0 ? 3 : 0))
+        }
+        .frame(width: width, height: height)
     }
 }
 
-/// Single stat display with label, percentage, and optional reset time
-struct ClaudeStatsStatItem: View {
-    let label: String
-    let percentage: Double
-    let fontSize: CGFloat
-    let resetsAt: Date?
-    var pacing: ClaudeStatsPacingData? = nil
-    var pacingDisplayMode: ClaudeStatsPacingDisplayMode = .arrowWithTime
+// MARK: - One limit
 
-    private var percentageColor: Color {
-        if percentage >= 90 { return .claudeAlert }
-        if percentage >= 75 { return .claudeAmber }
-        if percentage >= 50 { return .claudeCoral }
-        return .claudeTeal
-    }
+/// Heading, percentage with pacing arrow, bar, and countdown.
+struct LimitColumn: View {
+    let limit: UsageLimit
+    let preset: ClaudeStatsSizePreset
+    let showBar: Bool
+    let pacingMode: PacingDisplayMode
 
-    /// Format time remaining until reset in a clean way
-    private var timeRemainingText: String? {
-        guard let resetsAt = resetsAt else { return nil }
-        let now = Date()
-        guard resetsAt > now else { return nil }
-
-        let seconds = resetsAt.timeIntervalSince(now)
-        let minutes = Int(seconds / 60)
-        let hours = minutes / 60
-        let days = hours / 24
-
-        if days > 0 {
-            let remainingHours = hours % 24
-            if remainingHours > 0 {
-                return "\(days)d \(remainingHours)h left"
-            }
-            return "\(days)d left"
-        } else if hours > 0 {
-            let remainingMins = minutes % 60
-            if remainingMins > 0 {
-                return "\(hours)h \(remainingMins)m left"
-            }
-            return "\(hours)h left"
-        } else {
-            return "\(minutes)m left"
-        }
-    }
+    private var labelSize: CGFloat { max(preset.titleFontSize - 1, 7) }
+    private var valueSize: CGFloat { preset.titleFontSize + 5 }
+    private var detailSize: CGFloat { max(preset.titleFontSize - 2, 6) }
 
     var body: some View {
-        VStack(spacing: 1) {
-            // Show time remaining only for arrowWithTime mode
-            if pacingDisplayMode == .arrowWithTime, let timeText = timeRemainingText {
-                Text(timeText)
-                    .font(.system(size: fontSize - 2, weight: .regular))
-                    .foregroundColor(.claudeBeige.opacity(0.5))
-            }
-            HStack(spacing: 4) {
-                Text(label)
-                    .font(.system(size: fontSize + 1, weight: .medium))
-                    .foregroundColor(.claudeBeige.opacity(0.7))
-                HStack(spacing: 2) {
-                    Text("\(Int(percentage))%")
-                        .font(.system(size: fontSize + 3, weight: .bold, design: .rounded))
-                        .foregroundColor(percentageColor)
-                    // Show pacing arrow for arrowOnly and arrowWithTime
-                    if pacingDisplayMode != .hidden, let pacing = pacing {
-                        Text(pacing.state.arrow)
-                            .font(.system(size: fontSize + 2, weight: .semibold))
-                            .foregroundColor(pacing.state.color)
-                    }
+        VStack(alignment: .leading, spacing: 1) {
+            Text(limit.label.uppercased())
+                .font(.system(size: labelSize, weight: .semibold))
+                .foregroundColor(.claudeBeige.opacity(0.55))
+                .tracking(0.5)
+                .lineLimit(1)
+
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text("\(Int(limit.percent.rounded()))%")
+                    .font(.system(size: valueSize, weight: .bold, design: .rounded))
+                    .foregroundColor(limit.severity.color)
+                    .contentTransition(.numericText())
+
+                if pacingMode != .hidden, let pacing = limit.pacing {
+                    Text(pacing.arrow)
+                        .font(.system(size: valueSize - 3, weight: .semibold))
+                        .foregroundColor(pacing.color)
                 }
             }
+
+            if showBar {
+                UsageBar(
+                    percent: limit.percent,
+                    color: limit.severity.color,
+                    width: preset.columnWidth,
+                    height: preset.barHeight
+                )
+                .padding(.top, 1)
+            }
+
+            if pacingMode == .arrowWithTime, let time = limit.timeRemainingText {
+                Text(time)
+                    .font(.system(size: detailSize))
+                    .foregroundColor(.claudeBeige.opacity(0.45))
+                    .lineLimit(1)
+            }
         }
+        // Every column is exactly the bar's width. Sizing to content instead
+        // would let a long model name — the label comes from the API, so its
+        // length is not ours to control — widen the row past the notch edge.
+        .frame(width: preset.columnWidth, alignment: .leading)
     }
 }
 
-/// Content view showing Claude usage stats inside the notch
+// MARK: - Notch content
+
 struct ClaudeStatsView: View {
     @ObservedObject var manager: ClaudeUsageManager
     @ObservedObject var settings: ClaudeStatsSettings
 
+    private var preset: ClaudeStatsSizePreset { settings.sizePreset }
+
+    private var layout: ClaudeStatsLayout {
+        ClaudeStatsLayout(usage: manager.usageData, settings: settings)
+    }
+
     var body: some View {
         Group {
             if manager.isAuthenticated {
-                authenticatedView
+                content
             } else {
-                unauthenticatedView
+                signedOut
             }
         }
-        .padding(.horizontal, settings.sizePreset.horizontalPadding)
-        .padding(.top, 0)
-        .padding(.bottom, settings.sizePreset.bottomPadding)
-        .opacity(manager.isLoading ? 0.7 : 1.0)
+        .padding(.bottom, preset.bottomPadding)
+        .opacity(manager.isLoading ? 0.75 : 1.0)
         .animation(.easeInOut(duration: 0.2), value: manager.isLoading)
+        .animation(.easeInOut(duration: 0.35), value: manager.usageData)
     }
 
-    /// View when authenticated - shows usage stats
-    private var authenticatedView: some View {
-        // Stats row - centered
-        HStack(spacing: settings.sizePreset.statSpacing + 4) {
-            // Current Session (5-hour window)
-            ClaudeStatsStatItem(
-                label: "Session",
-                percentage: manager.usageData.sessionPercentage,
-                fontSize: settings.sizePreset.titleFontSize,
-                resetsAt: manager.usageData.sessionResetsAt,
-                pacing: manager.usageData.sessionPacing,
-                pacingDisplayMode: settings.pacingDisplayMode
-            )
-
-            // Claude logo divider
+    private var content: some View {
+        HStack(spacing: preset.statSpacing) {
+            // Logo leads the row, then every stat column in reading order.
             Image("ClaudeLogo")
                 .resizable()
                 .aspectRatio(contentMode: .fit)
-                .frame(height: settings.sizePreset.artworkSize * 1.1)
+                .frame(width: preset.artworkSize, height: preset.artworkSize)
 
-            // Weekly (all models - 7 day)
-            ClaudeStatsStatItem(
-                label: "Weekly",
-                percentage: manager.usageData.weeklyPercentage,
-                fontSize: settings.sizePreset.titleFontSize,
-                resetsAt: manager.usageData.weeklyResetsAt,
-                pacing: manager.usageData.weeklyPacing,
-                pacingDisplayMode: settings.pacingDisplayMode
-            )
-
-            // Only show Opus if it has usage
-            if manager.usageData.opusPercentage > 0 {
-                // Subtle divider before Opus
-                Rectangle()
-                    .fill(Color.claudeBeige.opacity(0.15))
-                    .frame(width: 1, height: settings.sizePreset.artworkSize * 0.7)
-
-                ClaudeStatsStatItem(
-                    label: "Opus",
-                    percentage: manager.usageData.opusPercentage,
-                    fontSize: settings.sizePreset.titleFontSize,
-                    resetsAt: manager.usageData.opusResetsAt
+            ForEach(layout.limits) { limit in
+                LimitColumn(
+                    limit: limit,
+                    preset: preset,
+                    showBar: settings.showBars,
+                    pacingMode: settings.pacingDisplayMode
                 )
             }
+
+            // Real credit spend. Absent entirely while it is zero.
+            if let spend = layout.spend {
+                Rectangle()
+                    .fill(Color.claudeBeige.opacity(0.15))
+                    .frame(width: ClaudeStatsLayout.dividerWidth, height: preset.artworkSize * 0.6)
+
+                CreditsColumn(spend: spend, preset: preset, width: layout.creditsWidth)
+            }
+
+            if layout.isEmpty {
+                Text("No usage data")
+                    .font(.system(size: preset.titleFontSize))
+                    .foregroundColor(.claudeBeige.opacity(0.5))
+            }
         }
+        // Keeps the first and last items clear of the curved edges.
+        .padding(.horizontal, preset.edgeInset)
+        // Any residual slack goes to the trailing edge so the logo stays pinned
+        // to the leading one.
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// View when not authenticated - shows login prompt
-    private var unauthenticatedView: some View {
+    private var signedOut: some View {
         HStack(spacing: 8) {
             Text("Claude")
-                .font(.system(size: settings.sizePreset.titleFontSize, weight: .semibold, design: .rounded))
-                .foregroundColor(.claudeCoral.opacity(0.5))
+                .font(.system(size: preset.titleFontSize, weight: .semibold, design: .rounded))
+                .foregroundColor(.claudeCoral.opacity(0.6))
 
-            Text("Click menu to login")
-                .font(.system(size: settings.sizePreset.artistFontSize + 1, weight: .medium))
+            Text("Open the menu to sign in")
+                .font(.system(size: max(preset.titleFontSize - 1, 7), weight: .medium))
                 .foregroundColor(.claudeBeige.opacity(0.5))
         }
+        .padding(.horizontal, preset.edgeInset)
+    }
+}
+
+/// Extra-usage credit spend.
+///
+/// Deliberately a step smaller than a stat column in every dimension — the
+/// three limits are the point of the notch, this is supporting detail. `width`
+/// is measured by `ClaudeStatsLayout` from these exact strings so the column
+/// hugs its content and the trailing inset matches the logo's leading one.
+struct CreditsColumn: View {
+    let spend: CreditSpend
+    let preset: ClaudeStatsSizePreset
+    let width: CGFloat
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text("CREDITS")
+                .font(.system(size: preset.creditsLabelSize, weight: .semibold))
+                .foregroundColor(.claudeBeige.opacity(0.45))
+                .tracking(0.5)
+                .lineLimit(1)
+
+            Text(spend.usedText)
+                .font(.system(size: preset.creditsValueSize, weight: .semibold, design: .rounded))
+                .foregroundColor(.claudeBeige.opacity(0.8))
+                .lineLimit(1)
+
+            Text(spend.capText)
+                .font(.system(size: preset.creditsDetailSize))
+                .foregroundColor(.claudeBeige.opacity(0.35))
+                .lineLimit(1)
+        }
+        .frame(width: width, alignment: .leading)
     }
 }

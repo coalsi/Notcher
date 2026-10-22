@@ -2,28 +2,72 @@
 //  NotchWindowController.swift
 //  Notcher
 //
-//  Base window controller for notch-style floating windows
+//  Borderless always-on-top window that renders a notch at the top of a display.
+//
+//  Two properties matter for stability:
+//
+//  1. The SwiftUI hosting controller is built once. Geometry changes flow
+//     through `NotchChrome`, an observable the view already watches, so a resize
+//     animates in place instead of replacing the view tree. Rebuilding the
+//     hosting controller on every size change was a visible flicker source in
+//     the previous version.
+//
+//  2. `dismiss()` genuinely closes and releases the window. The window is
+//     created with `isReleasedWhenClosed = false`, so dropping the reference
+//     without closing would leak it.
 //
 
 import AppKit
 import SwiftUI
 
-/// Base window controller for notch-style modules
-class NotchWindowController: NSWindowController {
-    private var targetDisplayID: CGDirectDisplayID?
+/// Observable geometry container. The notch view reads this, so updating it
+/// resizes the rendered shape without touching the view hierarchy.
+@MainActor
+final class NotchChrome: ObservableObject {
+    @Published var metrics: NotchMetrics
 
-    /// The content view to display in the notch
-    private var contentView: AnyView
+    init(metrics: NotchMetrics) {
+        self.metrics = metrics
+    }
+}
 
-    /// Size configuration
-    var notchWidth: CGFloat = 220
-    var notchHeight: CGFloat = 40
-    var earSize: CGFloat = 12
-    var bottomCornerRadius: CGFloat = 16
+/// The notch chrome plus its module-supplied content.
+private struct NotchContainer: View {
+    @ObservedObject var chrome: NotchChrome
+    let content: AnyView
 
-    init(contentView: AnyView, displayID: CGDirectDisplayID? = nil) {
-        self.contentView = contentView
-        self.targetDisplayID = displayID
+    var body: some View {
+        HStack(alignment: .top, spacing: 0) {
+            NotchEarShape(isLeftSide: true)
+                .fill(.black)
+                .frame(width: chrome.metrics.earSize, height: chrome.metrics.earSize)
+
+            ZStack {
+                NotchLiquidShape(bottomCornerRadius: chrome.metrics.bottomCornerRadius)
+                    .fill(.black)
+
+                content
+            }
+            .frame(width: chrome.metrics.width, height: chrome.metrics.height)
+            // Backstop: module content can never paint outside the notch body,
+            // whatever its intrinsic size turns out to be.
+            .clipped()
+
+            NotchEarShape(isLeftSide: false)
+                .fill(.black)
+                .frame(width: chrome.metrics.earSize, height: chrome.metrics.earSize)
+        }
+        .animation(.easeInOut(duration: 0.18), value: chrome.metrics)
+    }
+}
+
+@MainActor
+final class NotchWindowController {
+    private var window: NSWindow?
+    private let chrome: NotchChrome
+
+    init(content: AnyView, metrics: NotchMetrics) {
+        self.chrome = NotchChrome(metrics: metrics)
 
         let window = NSWindow(
             contentRect: .zero,
@@ -31,119 +75,76 @@ class NotchWindowController: NSWindowController {
             backing: .buffered,
             defer: false
         )
-
         window.backgroundColor = .clear
         window.isOpaque = false
         window.hasShadow = false
         window.level = .statusBar
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        // Passive overlay: never intercepts clicks meant for windows underneath.
         window.ignoresMouseEvents = true
+        window.isReleasedWhenClosed = false
 
-        super.init(window: window)
-
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(screenParametersDidChange),
-            name: NSApplication.didChangeScreenParametersNotification,
-            object: nil
+        let host = NSHostingController(rootView: NotchContainer(chrome: chrome, content: content))
+        host.view.frame.size = NSSize(
+            width: metrics.width + metrics.earSize * 2,
+            height: metrics.height
         )
+        window.contentViewController = host
 
-        rebuildNotchView()
+        self.window = window
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    deinit {
-        NotificationCenter.default.removeObserver(self)
-    }
-
-    /// Update the content view
-    func updateContentView(_ newContent: AnyView) {
-        self.contentView = newContent
-        rebuildNotchView()
-    }
-
-    /// Update size configuration
-    func updateSize(width: CGFloat, height: CGFloat, earSize: CGFloat, bottomCornerRadius: CGFloat) {
-        self.notchWidth = width
-        self.notchHeight = height
-        self.earSize = earSize
-        self.bottomCornerRadius = bottomCornerRadius
-        rebuildNotchView()
-        positionAtScreenTop()
-    }
-
-    private func rebuildNotchView() {
-        guard let window = window else { return }
-
-        let notchView = HStack(alignment: .top, spacing: 0) {
-            NotchEarShape(isLeftSide: true)
-                .fill(.black)
-                .frame(width: earSize, height: earSize)
-
-            ZStack {
-                NotchLiquidShape(earRadius: 0, bottomCornerRadius: bottomCornerRadius)
-                    .fill(.black)
-                contentView
-            }
-            .frame(width: notchWidth, height: notchHeight)
-
-            NotchEarShape(isLeftSide: false)
-                .fill(.black)
-                .frame(width: earSize, height: earSize)
-        }
-
-        let hostingController = NSHostingController(rootView: notchView)
-        window.contentViewController = hostingController
-    }
-
-    @objc private func screenParametersDidChange(_ notification: Notification) {
-        positionAtScreenTop()
-    }
-
-    func setTargetDisplay(_ displayID: CGDirectDisplayID?) {
-        targetDisplayID = displayID
-        positionAtScreenTop()
-    }
-
-    private func screenForDisplayID(_ displayID: CGDirectDisplayID) -> NSScreen? {
-        return NSScreen.screens.first { $0.displayID == displayID }
-    }
-
-    func positionAtScreenTop() {
-        guard let window = window else { return }
-
-        let screen: NSScreen?
-        if let targetID = targetDisplayID, let targetScreen = screenForDisplayID(targetID) {
-            screen = targetScreen
-        } else {
-            screen = NSScreen.main ?? NSScreen.screens.first
-        }
-
-        guard let screen = screen else { return }
-
-        let windowWidth = notchWidth + (earSize * 2)
-        let windowHeight = notchHeight
-
-        window.setContentSize(NSSize(width: windowWidth, height: windowHeight))
-
-        let screenFrame = screen.frame
-        let x = screenFrame.origin.x + (screenFrame.width - windowWidth) / 2
-        let y = screenFrame.maxY - windowHeight
-
-        window.setFrameOrigin(NSPoint(x: x, y: y))
-    }
-
-    func showNotchWindow() {
-        positionAtScreenTop()
-        showWindow(nil)
+    /// Show the window without stealing focus from the user's active app.
+    func present() {
         window?.orderFrontRegardless()
     }
 
-    func hideNotchWindow() {
+    /// Apply geometry and position for a display, in place.
+    func apply(metrics: NotchMetrics, on display: DisplaySnapshot) {
+        guard let window else { return }
+
+        chrome.metrics = metrics
+
+        let width = metrics.width + metrics.earSize * 2
+        let height = metrics.height
+        let frame = display.frame
+
+        // Centred horizontally, flush with the top edge of that display.
+        let origin = NSPoint(
+            x: frame.origin.x + (frame.width - width) / 2,
+            y: frame.maxY - height
+        )
+
+        window.setFrame(
+            NSRect(origin: origin, size: NSSize(width: width, height: height)),
+            display: true
+        )
+
+        // Conceal the pointer over the notch body only. The ear wedges sit
+        // outside it and are largely transparent, so hiding there would blank
+        // the pointer over visibly empty screen.
+        let body = CGRect(
+            x: origin.x + metrics.earSize,
+            y: origin.y,
+            width: metrics.width,
+            height: height
+        )
+        CursorConcealer.shared.setRegion(.rect(body), for: self)
+    }
+
+    /// Close and release the window.
+    ///
+    /// Owners must call this before dropping the controller. There is
+    /// deliberately no `deinit` backstop: `deinit` is nonisolated, and reaching
+    /// main-actor state from it via `assumeIsolated` crashes if ARC happens to
+    /// release the object off the main thread. `NotchModule` closes the window
+    /// on every path that drops it (disable, suspend, display removed,
+    /// termination), so a leak here would require a bug upstream.
+    func dismiss() {
+        CursorConcealer.shared.removeRegion(for: self)
         window?.orderOut(nil)
+        window?.contentViewController = nil
+        window?.close()
+        window = nil
     }
 }

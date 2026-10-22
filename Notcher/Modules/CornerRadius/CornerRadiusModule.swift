@@ -2,308 +2,248 @@
 //  CornerRadiusModule.swift
 //  Notcher
 //
-//  CornerRadius module - adds rounded corner overlays to screen corners
+//  Rounds off the physical corners of each display with black overlays.
+//
+//  Unlike the notch modules this is an effect module: it draws on every enabled
+//  display at once. Reconciliation is a three-way diff — remove overlays for
+//  displays that went away or were switched off, add them for new ones, and
+//  resize the rest in place.
+//
+//  Corner windows are keyed by display ID and looked up from the topology
+//  snapshot each pass. The previous version stored the `NSScreen` object itself,
+//  which macOS invalidates on reconfiguration, so overlays were positioned from
+//  stale frames after a resolution change.
 //
 
 import SwiftUI
 import Combine
-import AppKit
 
-final class CornerRadiusModule: NotcherModule, ObservableObject {
-    let id = "cornerradius"
-    let name = "CornerRadius"
-    let icon = "rectangle.roundedtop"
-    let category: ModuleCategory = .effect
-
-    @Published var isEnabled = false
-
+@MainActor
+final class CornerRadiusModule: Module {
     private let settings = CornerRadiusSettings.shared
-    private var windowControllers: [CGDirectDisplayID: CornerWindowController] = [:]
-    private var settingsCancellables = Set<AnyCancellable>()
-    private var lifecycleCancellables = Set<AnyCancellable>()
+    private var overlays: [CGDirectDisplayID: CornerOverlayGroup] = [:]
+    private var cancellables = Set<AnyCancellable>()
 
     init() {
-        // Observe settings changes
-        settings.$sizePreset
-            .sink { [weak self] _ in self?.updateAllCorners() }
-            .store(in: &settingsCancellables)
-        settings.$customSize
-            .sink { [weak self] _ in self?.updateAllCorners() }
-            .store(in: &settingsCancellables)
-        settings.$topLeftEnabled
-            .sink { [weak self] _ in self?.updateAllCorners() }
-            .store(in: &settingsCancellables)
-        settings.$topRightEnabled
-            .sink { [weak self] _ in self?.updateAllCorners() }
-            .store(in: &settingsCancellables)
-        settings.$bottomLeftEnabled
-            .sink { [weak self] _ in self?.updateAllCorners() }
-            .store(in: &settingsCancellables)
-        settings.$bottomRightEnabled
-            .sink { [weak self] _ in self?.updateAllCorners() }
-            .store(in: &settingsCancellables)
-    }
+        super.init(id: "cornerradius", name: "Corner Radius", icon: "rectangle.roundedtop", category: .effect)
 
-    func activate() {
-        setupWindowControllers()
-        setupObservers()
-    }
-
-    func deactivate() {
-        hideAllCorners()
-        windowControllers.removeAll()
-        lifecycleCancellables.removeAll()
-    }
-
-    // MARK: - Window Controllers
-
-    private func setupWindowControllers() {
-        for screen in NSScreen.screens {
-            let displayID = screen.displayID
-            if settings.isDisplayEnabled(displayID) {
-                let controller = CornerWindowController(screen: screen)
-                controller.show()
-                windowControllers[displayID] = controller
-            }
-        }
-    }
-
-    private func updateAllCorners() {
-        guard isEnabled else { return }
-        for controller in windowControllers.values {
-            controller.updateSize()
-        }
-    }
-
-    private func hideAllCorners() {
-        for controller in windowControllers.values {
-            controller.hide()
-        }
-    }
-
-    private func refreshAllCorners() {
-        guard isEnabled else { return }
-        windowControllers.removeAll()
-
-        for screen in NSScreen.screens {
-            let displayID = screen.displayID
-            if settings.isDisplayEnabled(displayID) {
-                let controller = CornerWindowController(screen: screen)
-                controller.show()
-                windowControllers[displayID] = controller
-            }
-        }
-    }
-
-    // MARK: - Observers
-
-    private func setupObservers() {
-        // Display configuration changes
-        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+        settings.objectWillChange
             .sink { [weak self] _ in
-                self?.handleDisplayChange()
-            }
-            .store(in: &lifecycleCancellables)
-
-        // Sleep/Wake notifications
-        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)
-            .sink { [weak self] _ in
-                self?.hideAllCorners()
-            }
-            .store(in: &lifecycleCancellables)
-
-        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
-            .sink { [weak self] _ in
-                // Delay slightly to let display come back
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                    self?.refreshAllCorners()
+                Task { @MainActor in
+                    self?.setNeedsReconcile()
+                    // Republish so the menu's status line picks up the new
+                    // size and corner count.
+                    self?.objectWillChange.send()
                 }
             }
-            .store(in: &lifecycleCancellables)
+            .store(in: &cancellables)
     }
 
-    private func handleDisplayChange() {
-        guard isEnabled else { return }
-
-        // Remove controllers for disconnected displays
-        let currentDisplayIDs = Set(NSScreen.screens.map { $0.displayID })
-        let existingDisplayIDs = Set(windowControllers.keys)
-
-        for displayID in existingDisplayIDs.subtracting(currentDisplayIDs) {
-            windowControllers[displayID]?.hide()
-            windowControllers.removeValue(forKey: displayID)
+    override func reconcile(_ topology: DisplayTopology, suspended: Bool) {
+        guard isEnabled, !suspended else {
+            removeAll()
+            return
         }
 
-        // Add controllers for new displays
-        for screen in NSScreen.screens {
-            let displayID = screen.displayID
-            if settings.isDisplayEnabled(displayID) && windowControllers[displayID] == nil {
-                let controller = CornerWindowController(screen: screen)
-                controller.show()
-                windowControllers[displayID] = controller
-            }
+        let size = settings.currentSize
+        let corners = settings.enabledCorners
+
+        // Displays that should have overlays right now.
+        let wanted = Set(
+            topology.displays
+                .filter { settings.isDisplayEnabled($0.id) }
+                .map(\.id)
+        )
+
+        // Drop overlays for displays that disappeared or were switched off.
+        for id in Set(overlays.keys).subtracting(wanted) {
+            overlays[id]?.dismiss()
+            overlays.removeValue(forKey: id)
         }
 
-        // Update positions for existing displays (in case resolution changed)
-        for (displayID, controller) in windowControllers {
-            if NSScreen.screens.first(where: { $0.displayID == displayID }) != nil {
-                controller.updateSize()
+        // Create or update the rest.
+        for display in topology.displays where wanted.contains(display.id) {
+            if let existing = overlays[display.id] {
+                existing.apply(frame: display.frame, size: size, corners: corners)
+            } else {
+                let group = CornerOverlayGroup()
+                group.apply(frame: display.frame, size: size, corners: corners)
+                overlays[display.id] = group
             }
-        }
-    }
-
-    // MARK: - Display Management
-
-    func toggleDisplay(_ displayID: CGDirectDisplayID) {
-        settings.toggleDisplay(displayID)
-
-        guard isEnabled else { return }
-
-        if settings.isDisplayEnabled(displayID) {
-            if let screen = NSScreen.screens.first(where: { $0.displayID == displayID }) {
-                let controller = CornerWindowController(screen: screen)
-                controller.show()
-                windowControllers[displayID] = controller
-            }
-        } else {
-            windowControllers[displayID]?.hide()
-            windowControllers.removeValue(forKey: displayID)
         }
     }
 
-    // MARK: - Settings Views
+    override func teardown() {
+        removeAll()
+    }
 
-    @ViewBuilder
-    var quickSettingsView: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // Size picker
-            HStack {
-                Text("Size")
-                    .font(.system(size: 12))
-                    .foregroundColor(.secondary)
-                Spacer()
-                Picker("", selection: Binding(
-                    get: { self.settings.sizePreset },
-                    set: { self.settings.sizePreset = $0 }
-                )) {
-                    ForEach(RadiusSize.allCases, id: \.self) { size in
-                        Text(size.displayName).tag(size)
+    private func removeAll() {
+        guard !overlays.isEmpty else { return }
+        for group in overlays.values { group.dismiss() }
+        overlays.removeAll()
+    }
+
+    override var status: ModuleStatus {
+        guard isEnabled else { return .off }
+
+        let active = overlays.count
+        guard active > 0 else {
+            return ModuleStatus("No displays enabled", tone: .warning)
+        }
+
+        let displays = active == 1 ? "1 display" : "\(active) displays"
+        let corners = settings.enabledCorners.count
+        let cornerText = corners == 4 ? "all corners" : "\(corners) corners"
+        return ModuleStatus("\(displays) · \(Int(settings.currentSize))px · \(cornerText)")
+    }
+
+    override var detailView: AnyView {
+        AnyView(CornerRadiusDetail(module: self))
+    }
+
+    var moduleSettings: CornerRadiusSettings { settings }
+}
+
+// MARK: - Overlay windows
+
+/// The four corner windows belonging to one display.
+@MainActor
+private final class CornerOverlayGroup {
+    private var windows: [ScreenCorner: NSWindow] = [:]
+
+    func apply(frame: CGRect, size: CGFloat, corners: Set<ScreenCorner>) {
+        for corner in ScreenCorner.allCases {
+            guard corners.contains(corner) else {
+                if let existing = windows[corner] {
+                    CursorConcealer.shared.removeRegion(for: existing)
+                    existing.orderOut(nil)
+                    existing.close()
+                }
+                windows.removeValue(forKey: corner)
+                continue
+            }
+
+            let window = windows[corner] ?? makeWindow(for: corner)
+            windows[corner] = window
+
+            let origin: NSPoint
+            switch corner {
+            case .topLeft:     origin = NSPoint(x: frame.minX, y: frame.maxY - size)
+            case .topRight:    origin = NSPoint(x: frame.maxX - size, y: frame.maxY - size)
+            case .bottomLeft:  origin = NSPoint(x: frame.minX, y: frame.minY)
+            case .bottomRight: origin = NSPoint(x: frame.maxX - size, y: frame.minY)
+            }
+
+            let frame = NSRect(origin: origin, size: NSSize(width: size, height: size))
+            window.setFrame(frame, display: true)
+
+            // Only the wedge outside the curve is painted, so only that part
+            // should swallow the pointer.
+            CursorConcealer.shared.setRegion(
+                .cornerWedge(frame: frame, corner: corner),
+                for: window
+            )
+            // The hosting view is created once per window; only its size changes.
+            (window.contentView as? NSHostingView<CornerView>)?.rootView =
+                CornerView(corner: corner, size: size)
+            window.orderFrontRegardless()
+        }
+    }
+
+    private func makeWindow(for corner: ScreenCorner) -> NSWindow {
+        let window = NSWindow(
+            contentRect: .zero,
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
+        )
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.hasShadow = false
+        window.level = .statusBar
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        window.ignoresMouseEvents = true
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: CornerView(corner: corner, size: 20))
+        return window
+    }
+
+    /// Close every window in the group.
+    ///
+    /// As with `NotchWindowController`, there is no `deinit` backstop — a
+    /// nonisolated `deinit` cannot safely touch these main-actor-owned windows.
+    /// The module calls this on every path that drops a group.
+    func dismiss() {
+        for window in windows.values {
+            CursorConcealer.shared.removeRegion(for: window)
+            window.orderOut(nil)
+            window.close()
+        }
+        windows.removeAll()
+    }
+}
+
+// MARK: - Settings page
+
+private struct CornerRadiusDetail: View {
+    @ObservedObject var module: CornerRadiusModule
+    @ObservedObject private var coordinator = DisplayCoordinator.shared
+    @ObservedObject private var settings: CornerRadiusSettings
+
+    init(module: CornerRadiusModule) {
+        self.module = module
+        self.settings = module.moduleSettings
+    }
+
+    var body: some View {
+        MenuSection("Size") {
+            MenuRow("Radius") {
+                Picker("", selection: $settings.sizePreset) {
+                    ForEach(RadiusSize.allCases, id: \.self) {
+                        Text($0.displayName).tag($0)
                     }
                 }
                 .pickerStyle(.menu)
-                .frame(width: 120)
             }
 
-            // Custom size slider
-            if self.settings.sizePreset == .custom {
-                HStack {
-                    Slider(value: Binding(
-                        get: { self.settings.customSize },
-                        set: { self.settings.customSize = $0 }
-                    ), in: 1...100, step: 1)
-                    Text("\(Int(self.settings.customSize))px")
-                        .font(.system(size: 11))
-                        .frame(width: 35, alignment: .trailing)
-                }
-            }
-
-            // Corners toggles
-            HStack(spacing: 12) {
-                Toggle("TL", isOn: Binding(
-                    get: { self.settings.topLeftEnabled },
-                    set: { self.settings.topLeftEnabled = $0 }
-                ))
-                    .toggleStyle(.checkbox)
-                Toggle("TR", isOn: Binding(
-                    get: { self.settings.topRightEnabled },
-                    set: { self.settings.topRightEnabled = $0 }
-                ))
-                    .toggleStyle(.checkbox)
-                Toggle("BL", isOn: Binding(
-                    get: { self.settings.bottomLeftEnabled },
-                    set: { self.settings.bottomLeftEnabled = $0 }
-                ))
-                    .toggleStyle(.checkbox)
-                Toggle("BR", isOn: Binding(
-                    get: { self.settings.bottomRightEnabled },
-                    set: { self.settings.bottomRightEnabled = $0 }
-                ))
-                    .toggleStyle(.checkbox)
-            }
-            .font(.system(size: 11))
-
-            // Displays section
-            if NSScreen.screens.count > 1 {
-                Divider()
-                    .padding(.vertical, 4)
-                Text("Displays")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(.secondary)
-                ForEach(NSScreen.screens, id: \.displayID) { screen in
-                    Toggle(screen.localizedName, isOn: Binding(
-                        get: { self.settings.isDisplayEnabled(screen.displayID) },
-                        set: { _ in self.toggleDisplay(screen.displayID) }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11))
+            if settings.sizePreset == .custom {
+                HStack(spacing: 8) {
+                    Slider(value: $settings.customSize, in: 1...100, step: 1)
+                    Text("\(Int(settings.customSize))px")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 40, alignment: .trailing)
                 }
             }
         }
-    }
 
-    @ViewBuilder
-    var settingsView: some View {
-        Form {
-            Section("Size") {
-                Picker("Corner Size", selection: Binding(
-                    get: { self.settings.sizePreset },
-                    set: { self.settings.sizePreset = $0 }
-                )) {
-                    ForEach(RadiusSize.allCases, id: \.self) { size in
-                        Text(size.displayName).tag(size)
-                    }
-                }
-
-                if self.settings.sizePreset == .custom {
-                    HStack {
-                        Text("Custom Size:")
-                        Slider(value: Binding(
-                            get: { self.settings.customSize },
-                            set: { self.settings.customSize = $0 }
-                        ), in: 1...100, step: 1)
-                        Text("\(Int(self.settings.customSize))px")
-                            .frame(width: 40, alignment: .trailing)
-                    }
-                }
+        MenuSection("Corners") {
+            ForEach(ScreenCorner.allCases) { corner in
+                MenuToggle(
+                    label: corner.displayName,
+                    isOn: Binding(
+                        get: { settings.enabledCorners.contains(corner) },
+                        set: { settings.setCorner(corner, enabled: $0) }
+                    )
+                )
             }
+        }
 
-            Section("Corners") {
-                Toggle("Top Left", isOn: Binding(
-                    get: { self.settings.topLeftEnabled },
-                    set: { self.settings.topLeftEnabled = $0 }
-                ))
-                Toggle("Top Right", isOn: Binding(
-                    get: { self.settings.topRightEnabled },
-                    set: { self.settings.topRightEnabled = $0 }
-                ))
-                Toggle("Bottom Left", isOn: Binding(
-                    get: { self.settings.bottomLeftEnabled },
-                    set: { self.settings.bottomLeftEnabled = $0 }
-                ))
-                Toggle("Bottom Right", isOn: Binding(
-                    get: { self.settings.bottomRightEnabled },
-                    set: { self.settings.bottomRightEnabled = $0 }
-                ))
-            }
-
-            Section("Displays") {
-                ForEach(NSScreen.screens, id: \.displayID) { screen in
-                    Toggle(screen.localizedName, isOn: Binding(
-                        get: { self.settings.isDisplayEnabled(screen.displayID) },
-                        set: { _ in self.toggleDisplay(screen.displayID) }
-                    ))
+        MenuSection("Displays") {
+            if coordinator.topology.displays.isEmpty {
+                MenuFootnote("No displays detected.")
+            } else {
+                ForEach(coordinator.topology.displays) { display in
+                    MenuToggle(
+                        label: display.name.isEmpty ? "Display \(display.id)" : display.name,
+                        isOn: Binding(
+                            get: { settings.isDisplayEnabled(display.id) },
+                            set: { settings.setDisplay(display.id, enabled: $0) }
+                        )
+                    )
                 }
             }
+            MenuFootnote("Rounds the physical corners of each selected screen. The overlays never intercept clicks.")
         }
     }
 }

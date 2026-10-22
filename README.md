@@ -1,86 +1,102 @@
-# Notcher
+<p align="center">
+  <img src="docs/screenshots/notch-claude.png" width="544" alt="Claude usage in the Notcher notch">
+</p>
 
-A modular macOS menu bar app that puts useful information in your MacBook's notch area.
+<h1 align="center">Notcher</h1>
 
-Notcher runs as a menu bar app with a unified dropdown menu, inline per-module settings, and multi-display support.
+<p align="center">
+  A notch for every display — showing your Claude usage or what's playing — and rounded corners to match macOS.
+</p>
+
+<p align="center">
+  <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-black">
+  <img alt="Swift 6" src="https://img.shields.io/badge/Swift-6-orange">
+  <img alt="MIT" src="https://img.shields.io/badge/license-MIT-blue">
+</p>
+
+Notcher is a menu bar app that draws a MacBook-style notch at the top of any screen, including external monitors that don't have one, and puts something useful in it. It can also round the square corners of your displays with the same curve macOS uses for windows.
 
 ## Modules
 
-### MusicNotch
-Displays the currently playing track from Apple Music alongside album artwork in the notch area. Uses MusicKit and the iTunes Search API for artwork — no AppleScript, no permissions prompts. Configurable size presets and text alignment.
+### Claude Stats
+Your claude.ai usage limits, read from the same data the claude.ai usage page uses:
 
-### ClaudeStats
-Shows your Claude AI usage statistics directly in the notch. Tracks session and weekly usage with percentage bars, pacing arrows (ahead/behind), and buffer/exhaustion time estimates. Displays per-model breakdown (Opus, Sonnet) and plan badge (Pro, Max, Team). Authenticates via your `sessionKey` cookie from claude.ai, with configurable refresh intervals.
+- **Session**, **weekly**, and **per-model** limits, each with a percentage, a fill bar, and time until reset. Colours follow the severity Claude itself reports, so the notch agrees with claude.ai.
+- A pacing arrow showing whether you're burning through a window faster or slower than an even spread.
+- **Usage credits** spent this month, shown only once there is spend, plus a locally recorded month-by-month history (the API only reports the current month).
+- This week's usage by product (Claude Code, Chats, Cowork…).
+- Two independent instances, so you can put one on each display.
 
-### CornerRadius
-Adds rounded corner overlays to your screen edges as a visual polish layer. Per-corner toggles, custom sizing, and multi-display support. Runs independently alongside any notch module.
+Sign in with your claude.ai `sessionKey` cookie. It's kept in the macOS Keychain, and a rejected request never deletes it — Claude occasionally answers a valid key with a 401/403, and Notcher just backs off and retries.
 
-## Features
+> Claude's usage endpoint isn't a public, documented API. It reports percentages, reset times and credit spend; it does **not** expose token counts.
 
-- **Single menu bar icon** with glassmorphism dropdown
-- **Modular architecture** — each module implements `NotcherModule` protocol
-- **Multi-display support** — assign modules to different screens
-- **Inline quick settings** in the dropdown, plus full settings windows
-- **Dark mode aware** menu bar icon (template image)
-- **Privacy manifest** included (UserDefaults CA92.1)
-- **Accessibility labels** on all interactive controls
+### Music
+The current Apple Music track with album artwork.
 
-## Architecture
+### Corner Radius
+Rounds the physical corners of each display with small overlays. Defaults to the exact window corner radius macOS is using, read at runtime (16pt on macOS 26), drawn with the same continuous "squircle" curve.
 
-```swift
-protocol NotcherModule: ObservableObject {
-    var id: String { get }
-    var name: String { get }
-    var icon: String { get }
-    var category: ModuleCategory { get }  // .notch or .effect
-    var isEnabled: Bool { get set }
+## Screenshots
 
-    func activate()
-    func deactivate()
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/menu.png" width="280" alt="Module list"><br><sub>Every module with a live status line</sub></td>
+    <td align="center"><img src="docs/screenshots/claude-settings.png" width="280" alt="Claude Stats settings"><br><sub>Per-module settings slide in</sub></td>
+    <td align="center"><img src="docs/screenshots/app-settings.png" width="280" alt="App settings"><br><sub>Open at login, pointer hiding, logs</sub></td>
+  </tr>
+</table>
 
-    var quickSettingsView: some View { get }
-    var settingsView: some View { get }
-}
-```
+The menu is a fixed size and pages slide within it, so nothing jumps as you move around. Screenshots are rendered by the app itself (`Notcher --export-screenshots <dir>`), so they show real data.
 
-Two categories control behavior:
-- **Notch** modules (MusicNotch, ClaudeStats) — mutually exclusive per display
-- **Effect** modules (CornerRadius) — run alongside any notch module
+## Behaviour
+
+- **One notch per display.** Turning on a notch module on an occupied display moves the other one out of the way.
+- **Passive overlays.** The notch and corners never intercept clicks.
+- **Pointer hides behind them**, the way a real notch occludes it. Can be switched off.
+- **Steady through sleep, wake, and monitor changes.** One coordinator owns all display and power notifications, debounces them, and modules only touch a window when something actually changed.
+- **Content-sized notch.** The Claude notch grows or shrinks to fit what it's showing, with equal margins on both ends.
+- **Open at login** from the app settings page.
 
 ## Requirements
 
-- macOS 12.0 (Monterey) or later
-- Xcode 15.0+
-- [XcodeGen](https://github.com/yonaskolb/XcodeGen) (generates the Xcode project from `project.yml`)
+- macOS 14 or later
+- Xcode 16 or later (Swift 6, strict concurrency)
+- [XcodeGen](https://github.com/yonaskolb/XcodeGen)
 
 ## Build
 
 ```bash
-# Generate the Xcode project
+brew install xcodegen
 xcodegen generate
-
-# Build via command line
-xcodebuild -scheme Notcher -configuration Release build
-
-# Or open in Xcode
-open Notcher.xcodeproj
+xcodebuild -project Notcher.xcodeproj -scheme Notcher -configuration Release build
 ```
 
-## Project Structure
+Builds are ad-hoc signed by default, so no Apple Developer account is needed. To sign with your own identity — which stops macOS asking for Keychain access again after every rebuild — create `Signing.local.xcconfig` (git-ignored) next to `Signing.xcconfig`:
+
+```
+CODE_SIGN_STYLE = Manual
+DEVELOPMENT_TEAM = YOURTEAMID
+CODE_SIGN_IDENTITY = Apple Development: Your Name (XXXXXXXXXX)
+```
+
+## Architecture
 
 ```
 Notcher/
-├── project.yml                  # XcodeGen project definition
-└── Notcher/
-    ├── App/                     # AppDelegate, ModuleRegistry, MenuBarIcon
-    ├── Core/                    # ModuleProtocol, NotchWindow, DisplayManager
-    ├── Modules/
-    │   ├── MusicNotch/          # Apple Music now-playing display
-    │   ├── ClaudeStats/         # Claude AI usage statistics
-    │   └── CornerRadius/        # Screen corner overlays
-    ├── UI/                      # Shared menu and settings views
-    └── PrivacyInfo.xcprivacy    # App privacy manifest
+├── App/        AppDelegate, ModuleRegistry, menu bar icon
+├── Core/       DisplayCoordinator, Module base classes, notch window and
+│               shapes, CursorConcealer, SystemAppearance, logging
+├── Modules/
+│   ├── ClaudeStats/
+│   ├── MusicNotch/
+│   └── CornerRadius/
+└── UI/         Fixed-size menu with sliding pages, shared controls
 ```
+
+Every module implements one idempotent `reconcile(topology, suspended:)`. Display changes, wake, settings edits and toggles all flow through the registry into that single path, so windows are resized or moved in place rather than torn down and rebuilt.
+
+Logs go to `~/Library/Logs/Notcher/notcher.log`.
 
 ## Support
 
@@ -88,4 +104,4 @@ If this is useful to you, you can support my work on [GitHub Sponsors](https://g
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).

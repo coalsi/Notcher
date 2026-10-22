@@ -2,183 +2,137 @@
 //  ModuleRegistry.swift
 //  Notcher
 //
-//  Central registry for all Notcher modules
+//  Owns every module and is the sole fan-out point for reconciliation.
+//
+//  Modules never subscribe to system notifications themselves. The registry
+//  subscribes once to `DisplayCoordinator` and reconciles every module in a
+//  defined order. Any other trigger (a settings edit, a toggle) funnels through
+//  `moduleDidChange` into the same pass, so there is one code path and no way
+//  for two triggers to race.
 //
 
-import Foundation
-import Combine
 import AppKit
+import Combine
 
-/// Central registry that manages all Notcher modules
+@MainActor
 final class ModuleRegistry: ObservableObject {
     static let shared = ModuleRegistry()
 
-    @Published private(set) var modules: [AnyNotcherModule] = []
+    @Published private(set) var modules: [Module] = []
 
-    /// Tracks which notch module is active on each display (displayID -> module)
-    @Published private(set) var activeNotchModules: [CGDirectDisplayID: AnyNotcherModule] = [:]
-
+    private let coordinator = DisplayCoordinator.shared
     private var cancellables = Set<AnyCancellable>()
+    private var pendingReconcile: Task<Void, Never>?
+    private let log = Log.shared
 
     private init() {}
 
-    /// Register a module with the registry
-    func register<M: NotcherModule>(_ module: M) {
-        let wrapped = AnyNotcherModule(module)
-        modules.append(wrapped)
+    // MARK: - Registration
 
-        // Load saved enabled state
-        let enabledKey = "notcher.module.\(wrapped.id).enabled"
-        if UserDefaults.standard.object(forKey: enabledKey) != nil {
-            wrapped.isEnabled = UserDefaults.standard.bool(forKey: enabledKey)
+    func register(_ module: Module) {
+        modules.append(module)
+        log.log(.info, "Registered \(module.name) [\(module.category.rawValue)] enabled=\(module.isEnabled)")
+    }
+
+    /// Subscribe to the coordinator and run the first reconcile pass.
+    /// Call once, after all modules are registered.
+    func start() {
+        coordinator.$topology
+            .combineLatest(coordinator.$isSuspended)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] topology, suspended in
+                self?.reconcileAll(topology: topology, suspended: suspended, reason: "coordinator")
+            }
+            .store(in: &cancellables)
+
+        resolveDisplayConflicts(coordinator.topology)
+        reconcileAll(
+            topology: coordinator.topology,
+            suspended: coordinator.isSuspended,
+            reason: "startup"
+        )
+    }
+
+    var notchModules: [Module] { modules.filter { $0.category == .notch } }
+    var effectModules: [Module] { modules.filter { $0.category == .effect } }
+
+    // MARK: - Reconciliation
+
+    /// Coalesce reconcile requests so a burst of settings changes produces one pass.
+    func moduleDidChange(_ module: Module) {
+        pendingReconcile?.cancel()
+        pendingReconcile = Task { [weak self] in
+            // Yield so a batch of synchronous property writes settles first.
+            await Task.yield()
+            guard !Task.isCancelled, let self else { return }
+            self.pendingReconcile = nil
+            self.resolveDisplayConflicts(self.coordinator.topology)
+            self.reconcileAll(
+                topology: self.coordinator.topology,
+                suspended: self.coordinator.isSuspended,
+                reason: "\(module.name) changed"
+            )
         }
+    }
 
-        // If enabled, activate on its assigned display
-        if wrapped.isEnabled {
-            if wrapped.category == .notch {
-                let displayID = wrapped.assignedDisplayID
-                // Only activate if no other notch module is on this display
-                if activeNotchModules[displayID] == nil {
-                    activeNotchModules[displayID] = wrapped
-                    wrapped.activate()
-                }
-            } else if wrapped.category == .effect {
-                wrapped.activate()
+    private func reconcileAll(topology: DisplayTopology, suspended: Bool, reason: String) {
+        log.log(.debug, "Reconciling \(modules.count) modules (\(reason))")
+        for module in modules {
+            module.reconcile(topology, suspended: suspended)
+        }
+        // No objectWillChange here. Each module publishes its own state and the
+        // menu observes modules directly; emitting from inside a reconcile that
+        // may itself run during a view update triggers SwiftUI's "publishing
+        // changes from within view updates" warning.
+    }
+
+    /// Enforce "at most one notch module per display".
+    ///
+    /// Runs before reconcile so the losing module is already disabled by the
+    /// time windows are placed — two notches never briefly overlap.
+    private func resolveDisplayConflicts(_ topology: DisplayTopology) {
+        var claimed: [CGDirectDisplayID: Module] = [:]
+
+        for module in notchModules where module.isEnabled {
+            guard let notch = module as? NotchModule else { continue }
+            let displayID = notch.assignedDisplayID
+
+            if let existing = claimed[displayID] {
+                log.log(.warn, "\(notch.name) disabled — \(existing.name) already occupies display \(displayID)")
+                notch.setEnabled(false, notify: false)
+            } else {
+                claimed[displayID] = notch
             }
         }
+        _ = topology
     }
 
-    /// Get all notch-category modules
-    var notchModules: [AnyNotcherModule] {
-        modules.filter { $0.category == .notch }
-    }
+    // MARK: - User actions
 
-    /// Get all effect-category modules
-    var effectModules: [AnyNotcherModule] {
-        modules.filter { $0.category == .effect }
-    }
-
-    /// Check if a notch module is active (on any display)
-    func isNotchModuleActive(_ module: AnyNotcherModule) -> Bool {
-        activeNotchModules.values.contains { $0.id == module.id }
-    }
-
-    /// Get the display a notch module is currently active on
-    func activeDisplayForModule(_ module: AnyNotcherModule) -> CGDirectDisplayID? {
-        for (displayID, activeModule) in activeNotchModules {
-            if activeModule.id == module.id {
-                return displayID
-            }
-        }
-        return nil
-    }
-
-    /// Activate a notch module on its assigned display
-    /// If another notch module is on that display, it will be deactivated
-    func activateNotchModule(_ module: AnyNotcherModule) {
-        guard module.category == .notch else { return }
-
-        let targetDisplayID = module.assignedDisplayID
-
-        // If this module is already active on this display, do nothing
-        if let existing = activeNotchModules[targetDisplayID], existing.id == module.id {
+    /// Toggle a module, moving conflicting notch modules out of the way.
+    func toggle(_ module: Module) {
+        if module.isEnabled {
+            module.setEnabled(false)
             return
         }
 
-        // If this module is active on a different display, deactivate it there first
-        if let currentDisplayID = activeDisplayForModule(module) {
-            activeNotchModules.removeValue(forKey: currentDisplayID)
-            module.deactivate()
-        }
-
-        // Deactivate any existing module on the target display
-        if let existing = activeNotchModules[targetDisplayID], existing.id != module.id {
-            existing.deactivate()
-            existing.isEnabled = false
-            saveModuleState(existing)
-        }
-
-        // Activate new module
-        activeNotchModules[targetDisplayID] = module
-        module.isEnabled = true
-        module.activate()
-        saveModuleState(module)
-
-        objectWillChange.send()
-    }
-
-    /// Deactivate a specific notch module
-    func deactivateNotchModule(_ module: AnyNotcherModule) {
-        guard module.category == .notch else { return }
-
-        // Find and remove from active modules
-        for (displayID, activeModule) in activeNotchModules {
-            if activeModule.id == module.id {
-                activeNotchModules.removeValue(forKey: displayID)
-                break
+        // Turning on a notch module evicts whatever holds that display.
+        if let notch = module as? NotchModule {
+            for other in notchModules where other !== notch && other.isEnabled {
+                guard let otherNotch = other as? NotchModule,
+                      otherNotch.assignedDisplayID == notch.assignedDisplayID else { continue }
+                log.log(.info, "Turning off \(other.name) to make room for \(notch.name)")
+                otherNotch.setEnabled(false, notify: false)
             }
         }
 
-        module.deactivate()
-        module.isEnabled = false
-        saveModuleState(module)
-
-        objectWillChange.send()
+        module.setEnabled(true)
     }
 
-    /// Toggle a notch module on/off
-    func toggleNotchModule(_ module: AnyNotcherModule) {
-        if isNotchModuleActive(module) {
-            deactivateNotchModule(module)
-        } else {
-            activateNotchModule(module)
-        }
-    }
+    func isActive(_ module: Module) -> Bool { module.isEnabled }
 
-    /// Toggle an effect module
-    func toggleEffectModule(_ module: AnyNotcherModule) {
-        guard module.category == .effect else { return }
-
-        if module.isEnabled {
-            module.deactivate()
-            module.isEnabled = false
-        } else {
-            module.activate()
-            module.isEnabled = true
-        }
-        saveModuleState(module)
-        objectWillChange.send()
-    }
-
-    /// Called when a module's display assignment changes
-    func moduleDisplayChanged(_ module: AnyNotcherModule, to newDisplayID: CGDirectDisplayID) {
-        guard module.category == .notch else { return }
-
-        // If module is currently active, move it to the new display
-        if isNotchModuleActive(module) {
-            // Remove from old display
-            if let oldDisplayID = activeDisplayForModule(module) {
-                activeNotchModules.removeValue(forKey: oldDisplayID)
-            }
-
-            // Deactivate any existing module on the new display
-            if let existing = activeNotchModules[newDisplayID], existing.id != module.id {
-                existing.deactivate()
-                existing.isEnabled = false
-                saveModuleState(existing)
-            }
-
-            // Reactivate on new display
-            module.deactivate()
-            activeNotchModules[newDisplayID] = module
-            module.activate()
-
-            objectWillChange.send()
-        }
-    }
-
-    private func saveModuleState(_ module: AnyNotcherModule) {
-        let key = "notcher.module.\(module.id).enabled"
-        UserDefaults.standard.set(module.isEnabled, forKey: key)
+    /// Close every window. Called on termination.
+    func teardownAll() {
+        for module in modules { module.teardown() }
     }
 }

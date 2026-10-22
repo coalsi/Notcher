@@ -1,39 +1,15 @@
 # macOS
 .DS_Store
-.AppleDouble
-.LSOverride
 
-# Xcode
-build/
-DerivedData/
+# Xcode — the project is generated from project.yml by XcodeGen
+*.xcodeproj
 *.xcworkspace
 xcuserdata/
-*.xcuserstate
-*.xcscmblueprint
+DerivedData/
+build/
 
-# Xcode project files with signing info (legacy sub-projects)
-# The main Notcher app uses XcodeGen (project.yml) - no pbxproj needed in repo
-music-notch/MusicNotch.xcodeproj/
-claude-usage-displaynotch/ClaudeStatsNotch/ClaudeStatsNotch.xcodeproj/
-radius-display/CornerRadius.xcodeproj/
+# Personal code-signing identity (see Signing.xcconfig)
+Signing.local.xcconfig
 
 # Swift Package Manager
 .build/
-Packages/
-Package.resolved
-
-# Legacy standalone projects (pre-unified)
-claude-usage-displaynotch/
-music-notch/
-radius-display/
-
-# Claude Usage Monitor (separate repo)
-claude-usage-monitor/
-
-# Firebase
-firebase-debug.log
-
-# Misc
-*.swp
-*~
-*.orig

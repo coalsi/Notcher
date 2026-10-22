@@ -1,0 +1,16 @@
+// Code signing.
+//
+// Defaults to ad-hoc ("Sign to Run Locally"), so a fresh clone builds with no
+// Apple Developer account. To sign with your own identity — which keeps Keychain
+// approvals stable across rebuilds — create Signing.local.xcconfig next to this
+// file (it is git-ignored) with:
+//
+//   CODE_SIGN_STYLE = Manual
+//   DEVELOPMENT_TEAM = YOURTEAMID
+//   CODE_SIGN_IDENTITY = Apple Development: Your Name (XXXXXXXXXX)
+
+CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = -
+DEVELOPMENT_TEAM =
+
+#include? "Signing.local.xcconfig"

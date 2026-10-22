@@ -2,259 +2,289 @@
 //  NotcherMenuView.swift
 //  Notcher
 //
-//  Glassmorphism dropdown menu for module selection
+//  The menu bar popover.
+//
+//  The whole view is pinned to one fixed size and pages slide horizontally
+//  within it. Nothing here can change the popover's dimensions, which is what
+//  removes the jumping: the previous menu expanded rows inline, so NSPopover
+//  animated its own resize while SwiftUI animated the disclosure, and the two
+//  animations fought over the same frames.
 //
 
 import SwiftUI
 
 struct NotcherMenuView: View {
     @ObservedObject var registry: ModuleRegistry
-    let onDismiss: () -> Void
+    @ObservedObject private var navigation = MenuNavigation.shared
+
+    var body: some View {
+        ZStack {
+            switch navigation.page {
+            case .root:
+                MenuRootPage(registry: registry)
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+
+            case .module(let id):
+                if let module = registry.modules.first(where: { $0.id == id }) {
+                    ModuleDetailPage(module: module)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                } else {
+                    // The module list is fixed at launch, so this is unreachable
+                    // in practice; falling back beats showing a blank popover.
+                    MenuRootPage(registry: registry)
+                }
+
+            case .app:
+                AppSettingsPage()
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .frame(width: MenuMetrics.width, height: MenuMetrics.height)
+        // Pages slide in from off-screen; without clipping they would be drawn
+        // outside the popover during the transition.
+        .clipped()
+    }
+}
+
+// MARK: - Root page
+
+private struct MenuRootPage: View {
+    @ObservedObject var registry: ModuleRegistry
 
     var body: some View {
         VStack(spacing: 0) {
-            // Notch modules section
-            if !registry.notchModules.isEmpty {
-                SectionHeader(title: "NOTCH DISPLAY")
-
-                ForEach(registry.notchModules, id: \.id) { module in
-                    ModuleRowView(
-                        module: module,
-                        isSelected: registry.isNotchModuleActive(module),
-                        onTap: {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                registry.toggleNotchModule(module)
-                            }
-                        }
-                    )
-                }
-            }
-
-            // Effect modules section
-            if !registry.effectModules.isEmpty {
-                if !registry.notchModules.isEmpty {
-                    Divider()
-                        .padding(.vertical, 8)
-                }
-
-                SectionHeader(title: "SCREEN EFFECTS")
-
-                ForEach(registry.effectModules, id: \.id) { module in
-                    ModuleRowView(
-                        module: module,
-                        isSelected: module.isEnabled,
-                        onTap: {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                registry.toggleEffectModule(module)
-                            }
-                        }
-                    )
-                }
-            }
-
-            // Placeholder when no modules
-            if registry.modules.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "puzzlepiece.extension")
-                        .font(.system(size: 32))
-                        .foregroundColor(.secondary)
-                    Text("No modules loaded")
-                        .font(.system(size: 14))
-                        .foregroundColor(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
-            }
-
-            Divider()
-                .padding(.vertical, 8)
-
-            // Footer
             HStack {
-                Button(action: {
-                    onDismiss()
-                    SettingsWindowController.shared.showGeneralSettings()
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "gear")
-                        Text("Settings")
-                    }
-                    .font(.system(size: 13))
-                    .foregroundColor(.secondary)
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(",", modifiers: .command)
-                .accessibilityLabel("Open Settings")
-
+                Text("Notcher")
+                    .font(.system(size: 13, weight: .semibold))
                 Spacer()
-
-                Button(action: { NSApplication.shared.terminate(nil) }) {
-                    HStack(spacing: 4) {
-                        Text("Quit")
-                        Text("Q")
-                            .font(.system(size: 11))
-                            .foregroundColor(Color.secondary.opacity(0.6))
-                    }
-                    .font(.system(size: 13))
-                    .foregroundColor(.secondary)
+                Button {
+                    MenuNavigation.shared.push(.app)
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .keyboardShortcut("q", modifiers: .command)
-                .accessibilityLabel("Quit Notcher")
+                .help("App settings")
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, MenuMetrics.horizontalPadding)
+            .padding(.top, 12)
             .padding(.bottom, 8)
-        }
-        .padding(.top, 8)
-        .background(VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow))
-    }
-}
-
-struct SectionHeader: View {
-    let title: String
-
-    var body: some View {
-        HStack {
-            Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(.secondary)
-            Spacer()
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
-    }
-}
-
-// MARK: - Settings Window Controller
-
-final class SettingsWindowController {
-    static let shared = SettingsWindowController()
-
-    private var windowController: NSWindowController?
-
-    private init() {}
-
-    func showSettings(for module: AnyNotcherModule) {
-        closeExistingWindow()
-
-        let contentView = SettingsWindowView(module: module)
-        let hostingController = NSHostingController(rootView: contentView)
-
-        let window = NSWindow(contentViewController: hostingController)
-        window.title = "\(module.name) Settings"
-        window.styleMask = [.titled, .closable, .resizable]
-        window.setContentSize(NSSize(width: 450, height: 350))
-        window.center()
-        window.isReleasedWhenClosed = false
-
-        windowController = NSWindowController(window: window)
-        windowController?.showWindow(nil)
-        activateApp()
-    }
-
-    func showGeneralSettings() {
-        closeExistingWindow()
-
-        let contentView = GeneralSettingsView()
-        let hostingController = NSHostingController(rootView: contentView)
-
-        let window = NSWindow(contentViewController: hostingController)
-        window.title = "Notcher Settings"
-        window.styleMask = [.titled, .closable, .resizable]
-        window.setContentSize(NSSize(width: 450, height: 300))
-        window.center()
-        window.isReleasedWhenClosed = false
-
-        windowController = NSWindowController(window: window)
-        windowController?.showWindow(nil)
-        activateApp()
-    }
-
-    private func activateApp() {
-        if #available(macOS 14.0, *) {
-            NSApp.activate()
-        } else {
-            NSApp.activate(ignoringOtherApps: true)
-        }
-    }
-
-    private func closeExistingWindow() {
-        windowController?.close()
-        windowController = nil
-    }
-}
-
-struct SettingsWindowView: View {
-    let module: AnyNotcherModule
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Image(systemName: module.icon)
-                    .font(.title2)
-                Text(module.name)
-                    .font(.title2.weight(.semibold))
-                Spacer()
-            }
-            .padding()
-            .background(Color(NSColor.windowBackgroundColor))
 
             Divider()
 
             ScrollView {
-                module.settingsView
-                    .padding()
+                VStack(spacing: 2) {
+                    ForEach(registry.modules) { module in
+                        ModuleListRow(module: module, registry: registry)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 8)
             }
-        }
-    }
-}
-
-struct GeneralSettingsView: View {
-    private var versionString: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
-        return "Version \(version) (\(build))"
-    }
-
-    var body: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "gearshape.2.fill")
-                .font(.system(size: 48))
-                .foregroundColor(.secondary)
-
-            Text("Notcher")
-                .font(.title.weight(.semibold))
-
-            Text(versionString)
-                .font(.subheadline)
-                .foregroundColor(.secondary)
+            .scrollBounceBehavior(.basedOnSize)
 
             Divider()
-                .padding(.vertical)
 
-            Text("General settings coming soon")
-                .foregroundColor(.secondary)
-
-            Spacer()
+            HStack {
+                Text("Notcher \(Bundle.appVersion)")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                Spacer()
+                Button("Quit") {
+                    NSApplication.shared.terminate(nil)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, MenuMetrics.horizontalPadding)
+            .padding(.vertical, 8)
         }
-        .padding(32)
+        .frame(width: MenuMetrics.width, height: MenuMetrics.height)
     }
 }
 
-struct VisualEffectBlur: NSViewRepresentable {
-    let material: NSVisualEffectView.Material
-    let blendingMode: NSVisualEffectView.BlendingMode
+/// One module in the list: icon, name, live status, a switch, and a chevron
+/// into its settings.
+///
+/// The switch and the row are separate hit targets — clicking the row opens
+/// settings, clicking the switch toggles. In the old menu the switch and the
+/// disclosure arrow sat side by side at mini size and were easy to mis-hit.
+private struct ModuleListRow: View {
+    @ObservedObject var module: Module
+    @ObservedObject var registry: ModuleRegistry
+    @ObservedObject private var coordinator = DisplayCoordinator.shared
 
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = material
-        view.blendingMode = blendingMode
-        view.state = .active
-        return view
+    @State private var isHovered = false
+
+    private var status: ModuleStatus { module.status }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button {
+                MenuNavigation.shared.push(.module(module.id))
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: module.icon)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(module.isEnabled ? Color.accentColor : Color.secondary)
+                        .frame(width: 22, height: 22)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(module.name)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.primary)
+
+                        Text(status.text)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(status.tone.style)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Toggle("", isOn: Binding(
+                get: { module.isEnabled },
+                set: { _ in registry.toggle(module) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .labelsHidden()
+            .help(module.isEnabled ? "Turn off \(module.name)" : "Turn on \(module.name)")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isHovered ? Color.primary.opacity(0.06) : .clear)
+        )
+        .onHover { isHovered = $0 }
     }
+}
 
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.blendingMode = blendingMode
+private extension ModuleStatus.Tone {
+    var style: HierarchicalShapeStyle {
+        switch self {
+        case .normal:  return .secondary
+        case .muted:   return .tertiary
+        case .warning: return .secondary
+        }
+    }
+}
+
+// MARK: - Module detail
+
+private struct ModuleDetailPage: View {
+    @ObservedObject var module: Module
+
+    var body: some View {
+        MenuPageLayout(title: module.name, onBack: { MenuNavigation.shared.popToRoot() }) {
+            // Every page leads with the on/off switch, so the most important
+            // control is always in the same place.
+            MenuSection("Status") {
+                Toggle(isOn: Binding(
+                    get: { module.isEnabled },
+                    set: { _ in ModuleRegistry.shared.toggle(module) }
+                )) {
+                    Text(module.isEnabled ? "On" : "Off").font(.system(size: 12))
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
+                if case .warning = module.status.tone {
+                    Label(module.status.text, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            module.detailView
+        }
+    }
+}
+
+// MARK: - App settings
+
+private struct AppSettingsPage: View {
+    @State private var launchAtLogin = LaunchAtLogin.isEnabled
+    @State private var needsApproval = LaunchAtLogin.requiresUserApproval
+    @State private var hidePointer = CursorConcealer.shared.isEnabled
+
+    var body: some View {
+        MenuPageLayout(title: "Notcher", onBack: { MenuNavigation.shared.popToRoot() }) {
+            MenuSection("General") {
+                Toggle(isOn: Binding(
+                    get: { launchAtLogin },
+                    set: { newValue in
+                        // Only reflect the change if macOS accepted it.
+                        if LaunchAtLogin.set(newValue) {
+                            launchAtLogin = newValue
+                        }
+                        needsApproval = LaunchAtLogin.requiresUserApproval
+                        launchAtLogin = LaunchAtLogin.isEnabled
+                    }
+                )) {
+                    Text("Open at login").font(.system(size: 12))
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
+                if needsApproval {
+                    MenuFootnote("Login items for Notcher are turned off in System Settings › General › Login Items. Enable it there to allow this.")
+                }
+
+                Toggle(isOn: Binding(
+                    get: { hidePointer },
+                    set: { newValue in
+                        hidePointer = newValue
+                        CursorConcealer.shared.setEnabled(newValue)
+                    }
+                )) {
+                    Text("Hide pointer behind overlays").font(.system(size: 12))
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
+                MenuFootnote("The pointer disappears under the notch and the rounded screen corners, the way a real notch occludes it.")
+            }
+
+            MenuSection("Diagnostics") {
+                MenuActionRow(label: "Reveal log file", icon: "doc.text.magnifyingglass") {
+                    NSWorkspace.shared.activateFileViewerSelecting([Log.fileURL])
+                }
+                MenuFootnote("Records display changes, sleep/wake, and network errors.")
+            }
+
+            MenuSection("About") {
+                MenuFootnote("Notcher \(Bundle.appVersion)\nA menu bar app for notch displays and screen corners.")
+            }
+        }
+        .onAppear {
+            launchAtLogin = LaunchAtLogin.isEnabled
+            needsApproval = LaunchAtLogin.requiresUserApproval
+        }
+    }
+}
+
+// MARK: - Helpers
+
+extension Bundle {
+    static var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let build = info?["CFBundleVersion"] as? String ?? "1"
+        return "\(short) (\(build))"
     }
 }

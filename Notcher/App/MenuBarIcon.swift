@@ -2,57 +2,60 @@
 //  MenuBarIcon.swift
 //  Notcher
 //
-//  Menu bar icon for Notcher - notch shape without logo
+//  The status-bar glyph: a small notch silhouette.
 //
 
 import AppKit
 
-/// Creates the Notcher menu bar icon - a notch silhouette
-func createNotcherMenuBarIcon() -> NSImage {
-    let iconWidth: CGFloat = 28
-    let iconHeight: CGFloat = 18
-    let earSize: CGFloat = 4
-    let cornerRadius: CGFloat = 6
+/// Draws the menu bar icon as a template image so macOS tints it correctly in
+/// light, dark, and highlighted states.
+func makeMenuBarIcon() -> NSImage {
+    let width: CGFloat = 22
+    let height: CGFloat = 14
+    let ear: CGFloat = 3.5
+    let radius: CGFloat = 5
 
-    let image = NSImage(size: NSSize(width: iconWidth, height: iconHeight), flipped: false) { rect in
-        // Draw left ear
-        let leftEarPath = NSBezierPath()
-        leftEarPath.move(to: NSPoint(x: earSize, y: iconHeight))
-        leftEarPath.line(to: NSPoint(x: earSize, y: iconHeight - earSize))
-        leftEarPath.appendArc(
-            withCenter: NSPoint(x: 0, y: iconHeight - earSize),
-            radius: earSize,
+    let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
+        NSColor.black.setFill()
+
+        // Left ear
+        let left = NSBezierPath()
+        left.move(to: NSPoint(x: ear, y: height))
+        left.line(to: NSPoint(x: ear, y: height - ear))
+        left.appendArc(
+            withCenter: NSPoint(x: 0, y: height - ear),
+            radius: ear,
             startAngle: 0,
             endAngle: 90,
             clockwise: false
         )
-        leftEarPath.close()
-        NSColor.black.setFill()
-        leftEarPath.fill()
+        left.close()
+        left.fill()
 
-        // Draw right ear
-        let rightEarPath = NSBezierPath()
-        rightEarPath.move(to: NSPoint(x: iconWidth - earSize, y: iconHeight))
-        rightEarPath.line(to: NSPoint(x: iconWidth - earSize, y: iconHeight - earSize))
-        rightEarPath.appendArc(
-            withCenter: NSPoint(x: iconWidth, y: iconHeight - earSize),
-            radius: earSize,
+        // Right ear
+        let right = NSBezierPath()
+        right.move(to: NSPoint(x: width - ear, y: height))
+        right.line(to: NSPoint(x: width - ear, y: height - ear))
+        right.appendArc(
+            withCenter: NSPoint(x: width, y: height - ear),
+            radius: ear,
             startAngle: 180,
             endAngle: 90,
             clockwise: true
         )
-        rightEarPath.close()
-        NSColor.black.setFill()
-        rightEarPath.fill()
+        right.close()
+        right.fill()
 
-        // Draw main notch body
-        let bodyRect = NSRect(x: earSize, y: 0, width: iconWidth - (earSize * 2), height: iconHeight)
-        let bodyPath = NSBezierPath(roundedRect: bodyRect, xRadius: cornerRadius, yRadius: cornerRadius)
-        // Square off the top corners
-        let topRect = NSRect(x: earSize, y: iconHeight - cornerRadius, width: iconWidth - (earSize * 2), height: cornerRadius)
-        bodyPath.append(NSBezierPath(rect: topRect))
-        NSColor.black.setFill()
-        bodyPath.fill()
+        // Body, rounded at the bottom and squared off at the top.
+        let bodyRect = NSRect(x: ear, y: 0, width: width - ear * 2, height: height)
+        let body = NSBezierPath(roundedRect: bodyRect, xRadius: radius, yRadius: radius)
+        body.append(NSBezierPath(rect: NSRect(
+            x: ear,
+            y: height - radius,
+            width: width - ear * 2,
+            height: radius
+        )))
+        body.fill()
 
         return true
     }

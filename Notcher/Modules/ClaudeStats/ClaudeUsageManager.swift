@@ -2,408 +2,351 @@
 //  ClaudeUsageManager.swift
 //  Notcher
 //
-//  Manages Claude usage data fetching with session cookie authentication
+//  Fetches Claude usage data and shares it between the notch slots.
+//
+//  Polling differs from the previous version in three ways that matter:
+//
+//  1. Subscribers are tracked by token, each carrying its own interval, and the
+//     poll runs at the *shortest* one. A plain reference count meant whichever
+//     slot subscribed first silently dictated the interval for both.
+//  2. Repeated failures back off exponentially instead of stopping polling
+//     permanently. Previously three consecutive failures — easily caused by a
+//     laptop sleeping through a poll — froze the display until a manual refresh.
+//  3. The poll loop is a cancellable Task rather than a Timer, so it cannot be
+//     orphaned by a subscriber churn and leaves nothing behind when it stops.
+//  4. A rejected request never deletes the stored session key. Only an explicit
+//     Sign out clears the Keychain. Claude intermittently answers 401/403 to a
+//     valid key — bot protection and rate limiting both look like this — and
+//     discarding the credential on the first one forced a manual re-entry of
+//     the *same* key the following morning.
 //
 
 import Foundation
 import Combine
-import WebKit
 import SwiftUI
 
-// MARK: - Pacing Models
 
-/// Pacing state based on usage rate
-enum ClaudeStatsPacingState {
-    case wayUnder   // < 0.5 pace ratio
-    case under      // 0.5-0.8
-    case optimal    // 0.8-1.2
-    case fast       // 1.2-1.5
-    case veryFast   // 1.5-2.0
-    case critical   // > 2.0
+/// A response the API rejected, keeping the status code so the cause is
+/// distinguishable. Previously 401 and 403 collapsed into one error, which made
+/// bot-protection and rate-limit responses indistinguishable from a genuinely
+/// invalid session key.
+enum ClaudeAPIError: LocalizedError, Equatable {
+    /// The server rejected the session key.
+    case unauthorized
+    /// Refused without questioning the key — typically bot protection or rate
+    /// limiting, and routinely transient.
+    case forbidden
+    case badStatus(Int)
 
-    var arrow: String {
+    var errorDescription: String? {
         switch self {
-        case .wayUnder: return "↓"
-        case .under: return "↘"
-        case .optimal: return "→"
-        case .fast: return "↗"
-        case .veryFast: return "↑"
-        case .critical: return "⬆"
+        case .unauthorized:      return "Claude rejected the saved session key"
+        case .forbidden:         return "Claude refused the request (403)"
+        case .badStatus(let c):  return "Claude returned HTTP \(c)"
         }
     }
 
-    var color: Color {
+    var statusCode: Int {
         switch self {
-        case .wayUnder: return .blue
-        case .under: return Color(red: 0.45, green: 0.75, blue: 0.70) // claudeTeal
-        case .optimal: return Color(red: 0.45, green: 0.75, blue: 0.70) // claudeTeal
-        case .fast: return Color(red: 0.95, green: 0.70, blue: 0.35) // claudeAmber
-        case .veryFast: return .orange
-        case .critical: return .red
+        case .unauthorized:     return 401
+        case .forbidden:        return 403
+        case .badStatus(let c): return c
         }
     }
 }
 
-/// Pacing data for usage windows
-struct ClaudeStatsPacingData {
-    let paceRatio: Double           // actual/ideal (1.0 = perfect)
-    let minutesUntilExhaustion: Double?
-    let minutesRemaining: Double
+// MARK: - Manager
 
-    var state: ClaudeStatsPacingState {
-        if paceRatio < 0.5 { return .wayUnder }
-        if paceRatio < 0.8 { return .under }
-        if paceRatio <= 1.2 { return .optimal }
-        if paceRatio <= 1.5 { return .fast }
-        if paceRatio <= 2.0 { return .veryFast }
-        return .critical
-    }
+@MainActor
+final class ClaudeUsageManager: ObservableObject {
+    static let shared = ClaudeUsageManager()
 
-    /// Time surplus (positive) or deficit (negative) in minutes
-    var timeDelta: Double? {
-        guard let exhaustion = minutesUntilExhaustion else { return nil }
-        return exhaustion - minutesRemaining
-    }
-
-    /// Formatted time delta string like "+2h buffer" or "out in 1h"
-    var timeDeltaText: String? {
-        guard let delta = timeDelta else { return nil }
-
-        if delta > 0 {
-            // Surplus time - buffer before hitting cap
-            return "+\(formatDuration(delta)) buffer"
-        } else {
-            // Deficit - will run out before window resets
-            return "out in \(formatDuration(abs(delta)))"
-        }
-    }
-
-    private func formatDuration(_ minutes: Double) -> String {
-        if minutes < 60 {
-            return "\(Int(minutes))m"
-        } else {
-            let hours = Int(minutes / 60)
-            let mins = Int(minutes.truncatingRemainder(dividingBy: 60))
-            if mins == 0 {
-                return "\(hours)h"
-            }
-            return "\(hours)h \(mins)m"
-        }
-    }
-
-    static let unknown = ClaudeStatsPacingData(paceRatio: 1.0, minutesUntilExhaustion: nil, minutesRemaining: 0)
-}
-
-/// Model for Claude usage data
-struct ClaudeUsageData {
-    // These are already percentages (0-100)
-    var sessionUtilization: Double = 0      // five_hour
-    var weeklyUtilization: Double = 0       // seven_day (all models)
-    var sonnetUtilization: Double = 0       // seven_day_sonnet
-    var opusUtilization: Double = 0         // seven_day_opus
-    var extraUsageUtilization: Double = 0   // extra_usage
-
-    var sessionResetsAt: Date?
-    var weeklyResetsAt: Date?
-    var sonnetResetsAt: Date?
-    var opusResetsAt: Date?
-
-    var lastUpdated: Date?
-
-    // Plan info
-    var planName: String?  // e.g., "claude_pro", "claude_max"
-    var planDisplayName: String? // e.g., "Pro", "Max"
-
-    // Computed percentages (already stored as percentages)
-    var opusPercentage: Double { opusUtilization }
-    var sonnetPercentage: Double { sonnetUtilization }
-    var weeklyPercentage: Double { weeklyUtilization }
-    var sessionPercentage: Double { sessionUtilization }
-
-    // MARK: - Pacing Calculations
-
-    /// Session pacing (5-hour window = 300 minutes)
-    var sessionPacing: ClaudeStatsPacingData {
-        calculatePacing(
-            utilization: sessionUtilization,
-            resetsAt: sessionResetsAt,
-            windowMinutes: 300
-        )
-    }
-
-    /// Weekly pacing (7-day window = 10080 minutes)
-    var weeklyPacing: ClaudeStatsPacingData {
-        calculatePacing(
-            utilization: weeklyUtilization,
-            resetsAt: weeklyResetsAt,
-            windowMinutes: 10080
-        )
-    }
-
-    /// Calculate pacing data for a usage window
-    private func calculatePacing(utilization: Double, resetsAt: Date?, windowMinutes: Double) -> ClaudeStatsPacingData {
-        guard let resetsAt = resetsAt else {
-            return .unknown
-        }
-
-        let now = Date()
-
-        // If reset time is in the past, return unknown (triggers refresh)
-        guard resetsAt > now else {
-            return .unknown
-        }
-
-        let minutesRemaining = resetsAt.timeIntervalSince(now) / 60.0
-        let minutesElapsed = windowMinutes - minutesRemaining
-
-        // Early in window with 0% usage is fine (optimal)
-        if utilization <= 0 && minutesElapsed < windowMinutes * 0.1 {
-            return ClaudeStatsPacingData(paceRatio: 1.0, minutesUntilExhaustion: nil, minutesRemaining: minutesRemaining)
-        }
-
-        // Ideal pace: should use 100% over the full window
-        // At any point, ideal usage = (elapsed / total) * 100
-        let idealUsage = (minutesElapsed / windowMinutes) * 100.0
-
-        // Prevent division by zero
-        let paceRatio: Double
-        if idealUsage <= 0 {
-            // Very early in window - any usage is technically infinite pace
-            // But let's be generous and treat small usage as fast, larger as critical
-            paceRatio = utilization > 10 ? 2.5 : (utilization > 0 ? 1.5 : 1.0)
-        } else {
-            paceRatio = utilization / idealUsage
-        }
-
-        // Calculate when we'd hit 100% at current pace
-        var minutesUntilExhaustion: Double? = nil
-        if utilization > 0 && minutesElapsed > 0 {
-            let usageRatePerMinute = utilization / minutesElapsed
-            let remainingUsage = 100.0 - utilization
-            if usageRatePerMinute > 0 {
-                minutesUntilExhaustion = remainingUsage / usageRatePerMinute
-            }
-        }
-
-        return ClaudeStatsPacingData(
-            paceRatio: paceRatio,
-            minutesUntilExhaustion: minutesUntilExhaustion,
-            minutesRemaining: minutesRemaining
-        )
-    }
-}
-
-/// Manages Claude usage data via session cookie authentication
-final class ClaudeUsageManager: NSObject, ObservableObject {
     @Published private(set) var isAuthenticated = false
     @Published private(set) var isLoading = false
     @Published private(set) var lastError: String?
+    /// Claude is rejecting the saved key. The key is still stored — this only
+    /// tells the UI that it may need refreshing.
+    @Published private(set) var credentialRejected = false
     @Published private(set) var usageData = ClaudeUsageData()
 
     private var sessionCookie: String?
-    @Published private(set) var organizationId: String?
-    private var refreshTimer: Timer?
+    private var organizationId: String?
 
-    // UserDefaults keys - use original keys for backward compatibility
-    private static let sessionCookieKey = "claudeSessionCookie"
+    /// Active subscribers and their requested intervals.
+    private var subscriptions: [UUID: TimeInterval] = [:]
+    private var pollTask: Task<Void, Never>?
+    private var consecutiveFailures = 0
+
     private static let organizationIdKey = "claudeOrganizationId"
+    private static let maxBackoff: TimeInterval = 1800 // 30 minutes
 
-    override init() {
-        super.init()
-        loadStoredCredentials()
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 60
+        config.waitsForConnectivity = true
+        return URLSession(configuration: config)
+    }()
+
+    private init() {
+        organizationId = UserDefaults.standard.string(forKey: Self.organizationIdKey)
+        loadCredentialInBackground()
     }
 
-    // MARK: - Authentication
+    /// Read the stored session key off the main thread.
+    ///
+    /// Keychain reads can block on a system permission dialog: the item's ACL is
+    /// tied to the app's code signature, so every rebuild of an ad-hoc-signed
+    /// build triggers one. Doing this synchronously in `init` froze the entire
+    /// app at launch — no menu bar icon, no notch — until the dialog was
+    /// answered. Now the app starts normally and simply shows "Not signed in"
+    /// until the read completes.
+    private func loadCredentialInBackground() {
+        Task { [weak self] in
+            let data = await Task.detached(priority: .utility) { () -> Data? in
+                if let current = Keychain.load(account: ClaudeCredentials.account) {
+                    return current
+                }
+                // One-time handoff from the interim "Notched" build. Its copy is
+                // removed only after the new copy has been written and read back.
+                if let interim = Keychain.load(account: "claude-session", service: Migration.interimDomain) {
+                    if Keychain.save(account: ClaudeCredentials.account, data: interim) {
+                        Keychain.delete(account: "claude-session", service: Migration.interimDomain)
+                    }
+                    return interim
+                }
+                return nil
+            }.value
 
-    /// Load stored credentials from UserDefaults
-    private func loadStoredCredentials() {
-        sessionCookie = UserDefaults.standard.string(forKey: Self.sessionCookieKey)
-        organizationId = UserDefaults.standard.string(forKey: Self.organizationIdKey)
-        if sessionCookie != nil {
-            isAuthenticated = true
-            startPolling()
-            Task { await fetchUsageData() }
+            guard let self,
+                  let data,
+                  let cookie = String(data: data, encoding: .utf8),
+                  !cookie.isEmpty
+            else {
+                Log.shared.log(.info, "No stored Claude credential")
+                return
+            }
+
+            self.sessionCookie = cookie
+            self.isAuthenticated = true
+            Log.shared.log(.info, "Claude credential loaded")
+            self.restartPolling(reason: "credential loaded")
         }
     }
 
-    /// Store credentials to UserDefaults
-    private func storeCredentials() {
-        UserDefaults.standard.set(sessionCookie, forKey: Self.sessionCookieKey)
-        UserDefaults.standard.set(organizationId, forKey: Self.organizationIdKey)
+    // MARK: Subscriptions
+
+    /// Register interest in usage data. Returns a token used to unsubscribe.
+    @discardableResult
+    func subscribe(interval: TimeInterval) -> UUID {
+        let token = UUID()
+        subscriptions[token] = interval
+        restartPolling(reason: "subscriber added")
+        return token
     }
 
-    /// Clear stored credentials
-    func logout() {
-        sessionCookie = nil
-        organizationId = nil
-        isAuthenticated = false
-        usageData = ClaudeUsageData()
-        UserDefaults.standard.removeObject(forKey: Self.sessionCookieKey)
-        UserDefaults.standard.removeObject(forKey: Self.organizationIdKey)
-        stopPolling()
+    /// Update an existing subscriber's interval in place.
+    func update(token: UUID, interval: TimeInterval) {
+        guard subscriptions[token] != interval else { return }
+        subscriptions[token] = interval
+        restartPolling(reason: "interval changed")
     }
 
-    /// Set session cookie after WebView login
-    func setSession(cookie: String, organizationId: String?) {
-        self.sessionCookie = cookie
-        self.organizationId = organizationId
-        self.isAuthenticated = true
-        storeCredentials()
-        startPolling()
-        Task { await fetchUsageData() }
+    func unsubscribe(_ token: UUID) {
+        guard subscriptions.removeValue(forKey: token) != nil else { return }
+        restartPolling(reason: "subscriber removed")
     }
 
-    // MARK: - Data Fetching
+    /// Shortest interval any subscriber asked for.
+    private var effectiveInterval: TimeInterval {
+        subscriptions.values.min() ?? 300
+    }
 
-    /// Fetch usage data from Claude API
-    func fetchUsageData() async {
-        guard let cookie = sessionCookie else {
-            lastError = "Not authenticated"
+    // MARK: Polling
+
+    private func restartPolling(reason: String) {
+        pollTask?.cancel()
+        pollTask = nil
+
+        guard isAuthenticated, !subscriptions.isEmpty else {
+            let why = !isAuthenticated ? "not signed in" : "no notch visible"
+            Log.shared.log(.debug, "Claude polling idle — \(why) [\(reason)]")
             return
         }
 
+        let interval = effectiveInterval
+        Log.shared.log(.info, "Claude polling every \(Int(interval))s (\(reason))")
+
+        pollTask = Task { [weak self] in
+            // Fetch immediately so a fresh subscriber is not left blank.
+            await self?.fetch()
+
+            while !Task.isCancelled {
+                guard let self else { return }
+                let delay = self.nextDelay(base: interval)
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled else { return }
+                await self.fetch()
+            }
+        }
+    }
+
+    /// Normal interval, or an exponentially backed-off one after failures.
+    /// Polling is never abandoned outright — it just slows down.
+    private func nextDelay(base: TimeInterval) -> TimeInterval {
+        guard consecutiveFailures > 0 else { return base }
+        let backoff = base * pow(2.0, Double(min(consecutiveFailures, 6)))
+        return min(backoff, Self.maxBackoff)
+    }
+
+    /// Fetch immediately and reset any backoff.
+    func refreshNow() {
+        consecutiveFailures = 0
+
+        // With no visible notch there is no poll loop to restart, but the user
+        // can still press Refresh from the settings window — honour it with a
+        // one-off fetch rather than doing nothing.
+        guard !subscriptions.isEmpty else {
+            guard isAuthenticated else { return }
+            Task { [weak self] in await self?.fetch() }
+            return
+        }
+
+        restartPolling(reason: "manual refresh")
+    }
+
+    // MARK: Fetching
+
+    private func fetch() async {
+        guard let cookie = sessionCookie else { return }
+
         isLoading = true
-        lastError = nil
 
         do {
-            // First get organization ID if we don't have it
             if organizationId == nil {
                 organizationId = try await fetchOrganizationId(cookie: cookie)
-                storeCredentials()
+                UserDefaults.standard.set(organizationId, forKey: Self.organizationIdKey)
             }
+            guard let orgId = organizationId else { throw URLError(.badServerResponse) }
 
-            guard let orgId = organizationId else {
-                throw URLError(.badServerResponse)
-            }
-
-            // Fetch usage data and subscription details in parallel
             async let usageTask = fetchUsage(cookie: cookie, orgId: orgId)
-            async let subscriptionTask = fetchSubscriptionDetails(cookie: cookie, orgId: orgId)
+            async let planTask = fetchPlanName(cookie: cookie, orgId: orgId)
 
-            var usageResult = try await usageTask
-            let planName = try? await subscriptionTask
-            usageResult.planDisplayName = planName
-            let finalData = usageResult
+            var result = try await usageTask
+            result.planDisplayName = try? await planTask
 
-            await MainActor.run {
-                self.usageData = finalData
-                self.isLoading = false
+            usageData = result
+            if let spend = result.spend {
+                SpendHistory.shared.record(spend)
+            }
+            lastError = nil
+            credentialRejected = false
+            isLoading = false
+
+            if consecutiveFailures > 0 {
+                Log.shared.log(.info, "Claude fetch recovered after \(consecutiveFailures) failure(s)")
+                consecutiveFailures = 0
+                // Return to the normal cadence now that the API is answering.
+                restartPolling(reason: "recovered")
             }
         } catch {
-            await MainActor.run {
-                self.lastError = error.localizedDescription
-                self.isLoading = false
-                // If auth error, clear session
-                if let urlError = error as? URLError, urlError.code == .userAuthenticationRequired {
-                    self.logout()
-                }
+            isLoading = false
+            consecutiveFailures += 1
+            lastError = error.localizedDescription
+
+            // The stored key is never deleted here. An earlier version signed
+            // out on any 401 or 403, which destroyed a perfectly good key the
+            // first time Claude returned a transient rejection — observed three
+            // times over a week, each needing the *same* key re-entered by hand
+            // the next morning. Rejections are now treated as retryable: the
+            // credential is kept, polling backs off, and only an explicit
+            // Sign out clears the Keychain.
+            if let apiError = error as? ClaudeAPIError {
+                credentialRejected = (apiError == .unauthorized)
+                Log.shared.log(
+                    .warn,
+                    "Claude fetch rejected with HTTP \(apiError.statusCode) (\(consecutiveFailures)x) — keeping saved key, retrying in \(Int(nextDelay(base: effectiveInterval)))s"
+                )
+            } else {
+                Log.shared.log(
+                    .warn,
+                    "Claude fetch failed (\(consecutiveFailures)x): \(error.localizedDescription) — retrying in \(Int(nextDelay(base: effectiveInterval)))s"
+                )
             }
         }
     }
 
-    /// Fetch organization ID from Claude API
-    private func fetchOrganizationId(cookie: String) async throws -> String {
-        guard let url = URL(string: "https://claude.ai/api/organizations") else {
-            throw URLError(.badURL)
-        }
-
+    private func authorizedRequest(_ url: URL, cookie: String) -> URLRequest {
         var request = URLRequest(url: url)
         request.setValue("sessionKey=\(cookie)", forHTTPHeaderField: "Cookie")
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw URLError(.badServerResponse)
-        }
-
-        if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
-            throw URLError(.userAuthenticationRequired)
-        }
-
-        guard httpResponse.statusCode == 200 else {
-            throw URLError(.badServerResponse)
-        }
-
-        // Parse organizations array and get first org ID
-        if let json = try JSONSerialization.jsonObject(with: data) as? [[String: Any]],
-           let firstOrg = json.first,
-           let uuid = firstOrg["uuid"] as? String {
-            return uuid
-        }
-
-        throw URLError(.cannotParseResponse)
+        request.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        // Closer to what a browser sends. Does not change authentication, but
+        // makes a plain URLSession request less likely to be answered with a
+        // bot-protection 403 in the first place.
+        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        request.setValue("https://claude.ai", forHTTPHeaderField: "Origin")
+        return request
     }
 
-    /// Fetch usage data from Claude API - fetches from /usage endpoint
+    private func fetchOrganizationId(cookie: String) async throws -> String {
+        guard let url = URL(string: "https://claude.ai/api/organizations") else { throw URLError(.badURL) }
+
+        let (data, response) = try await Self.session.data(for: authorizedRequest(url, cookie: cookie))
+        try Self.validate(response)
+
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              let uuid = json.first?["uuid"] as? String else {
+            throw URLError(.cannotParseResponse)
+        }
+        return uuid
+    }
+
     private func fetchUsage(cookie: String, orgId: String) async throws -> ClaudeUsageData {
-        // Use the /usage endpoint
         guard let url = URL(string: "https://claude.ai/api/organizations/\(orgId)/usage") else {
             throw URLError(.badURL)
         }
 
-        var request = URLRequest(url: url)
-        request.setValue("sessionKey=\(cookie)", forHTTPHeaderField: "Cookie")
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.2 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("*/*", forHTTPHeaderField: "Accept")
+        var request = authorizedRequest(url, cookie: cookie)
         request.setValue("https://claude.ai/settings/usage", forHTTPHeaderField: "Referer")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw URLError(.badServerResponse)
-        }
-
-        if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
-            throw URLError(.userAuthenticationRequired)
-        }
-
-        // Parse the response
-        return try parseUsageEndpoint(data)
+        let (data, response) = try await Self.session.data(for: request)
+        try Self.validate(response)
+        return Self.parseUsage(data)
     }
 
-    /// Fetch subscription details to get plan name
-    private func fetchSubscriptionDetails(cookie: String, orgId: String) async throws -> String? {
+    private func fetchPlanName(cookie: String, orgId: String) async throws -> String? {
         guard let url = URL(string: "https://claude.ai/api/organizations/\(orgId)/subscription_details") else {
-            throw URLError(.badURL)
-        }
-
-        var request = URLRequest(url: url)
-        request.setValue("sessionKey=\(cookie)", forHTTPHeaderField: "Cookie")
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.2 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-
-        guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
             return nil
         }
 
-        // Parse to find plan name
-        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            // Try different possible keys for plan name
-            if let plan = json["plan"] as? [String: Any],
-               let name = plan["name"] as? String {
-                return formatPlanName(name)
-            }
-            if let planName = json["plan_name"] as? String {
-                return formatPlanName(planName)
-            }
-            if let type = json["type"] as? String {
-                return formatPlanName(type)
-            }
-            // Check for tier info
-            if let tier = json["tier"] as? String {
-                return formatPlanName(tier)
-            }
-        }
+        let (data, response) = try await Self.session.data(for: authorizedRequest(url, cookie: cookie))
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
 
-        return nil
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+
+        let raw = (json["plan"] as? [String: Any])?["name"] as? String
+            ?? json["plan_name"] as? String
+            ?? json["type"] as? String
+            ?? json["tier"] as? String
+
+        return raw.map(Self.formatPlanName)
     }
 
-    /// Format plan name for display (e.g., "claude_max_200" -> "Max $200")
-    private func formatPlanName(_ name: String) -> String {
+    private static func validate(_ response: URLResponse) throws {
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        switch http.statusCode {
+        case 200...299: return
+        case 401:       throw ClaudeAPIError.unauthorized
+        case 403:       throw ClaudeAPIError.forbidden
+        default:        throw ClaudeAPIError.badStatus(http.statusCode)
+        }
+    }
+
+    static func formatPlanName(_ name: String) -> String {
         let lower = name.lowercased()
         if lower.contains("max") {
             if lower.contains("200") { return "Max $200" }
@@ -417,160 +360,198 @@ final class ClaudeUsageManager: NSObject, ObservableObject {
         return name.capitalized
     }
 
-    /// Parse /usage API response
-    /// Expected format:
-    /// {
-    ///     "five_hour": { "utilization": 17, "resets_at": "2026-01-26T06:00:00.209169+00:00" },
-    ///     "seven_day": { "utilization": 89, "resets_at": "2026-01-26T04:00:00.209191+00:00" },
-    ///     "seven_day_sonnet": { "utilization": 1, "resets_at": "..." },
-    ///     "seven_day_opus": null,
-    ///     "extra_usage": null
-    /// }
-    private func parseUsageEndpoint(_ data: Data) throws -> ClaudeUsageData {
+    /// Parse the `/usage` payload. Each window may be absent or null.
+    /// Parse the `/usage` payload.
+    ///
+    /// Prefers the `limits` array, which carries the API's own severity and
+    /// active flag. Falls back to the older top-level windows when it is absent.
+    static func parseUsage(_ data: Data) -> ClaudeUsageData {
         var usage = ClaudeUsageData()
         usage.lastUpdated = Date()
-
-        let dateFormatter = ISO8601DateFormatter()
-        dateFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
 
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return usage
         }
 
-        // Parse five_hour (current session)
-        if let fiveHour = json["five_hour"] as? [String: Any] {
-            if let utilization = fiveHour["utilization"] as? Double {
-                usage.sessionUtilization = utilization
-            }
-            if let resetsAt = fiveHour["resets_at"] as? String {
-                usage.sessionResetsAt = dateFormatter.date(from: resetsAt)
-            }
+        if let rawLimits = json["limits"] as? [[String: Any]], !rawLimits.isEmpty {
+            usage.limits = rawLimits.enumerated().compactMap(parseLimit)
+        } else {
+            usage.limits = parseLegacyWindows(json)
         }
 
-        // Parse seven_day (weekly - all models)
-        if let sevenDay = json["seven_day"] as? [String: Any] {
-            if let utilization = sevenDay["utilization"] as? Double {
-                usage.weeklyUtilization = utilization
-            }
-            if let resetsAt = sevenDay["resets_at"] as? String {
-                usage.weeklyResetsAt = dateFormatter.date(from: resetsAt)
-            }
-        }
-
-        // Parse seven_day_sonnet
-        if let sonnet = json["seven_day_sonnet"] as? [String: Any] {
-            if let utilization = sonnet["utilization"] as? Double {
-                usage.sonnetUtilization = utilization
-            }
-            if let resetsAt = sonnet["resets_at"] as? String {
-                usage.sonnetResetsAt = dateFormatter.date(from: resetsAt)
-            }
-        }
-
-        // Parse seven_day_opus
-        if let opus = json["seven_day_opus"] as? [String: Any] {
-            if let utilization = opus["utilization"] as? Double {
-                usage.opusUtilization = utilization
-            }
-            if let resetsAt = opus["resets_at"] as? String {
-                usage.opusResetsAt = dateFormatter.date(from: resetsAt)
-            }
-        }
-
-        // Parse extra_usage if present
-        if let extraUsage = json["extra_usage"] as? [String: Any] {
-            if let utilization = extraUsage["utilization"] as? Double {
-                usage.extraUsageUtilization = utilization
-            }
-        }
-
+        usage.spend = parseSpend(json)
+        usage.productBreakdown = parseBreakdown(json)
+        usage.allowances = parseAllowances(json)
         return usage
     }
 
+    private static func parseLimit(index: Int, raw: [String: Any]) -> UsageLimit? {
+        guard let apiKind = raw["kind"] as? String else { return nil }
 
-    // MARK: - Polling
+        let kind = UsageLimit.Kind(apiKind: apiKind)
+        // Ignore caps the UI has no sensible heading for.
+        guard kind != .other(apiKind) || apiKind.hasPrefix("weekly") else { return nil }
 
-    /// Start periodic polling for usage data
-    func startPolling(interval: TimeInterval = 300) { // 5 minutes default
-        stopPolling()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            Task { await self?.fetchUsageData() }
+        let percent = (raw["percent"] as? NSNumber)?.doubleValue ?? 0
+        let severity = UsageLimit.Severity(rawValue: raw["severity"] as? String ?? "") ?? .normal
+        let resetsAt = (raw["resets_at"] as? String).flatMap(parseDate)
+        let isActive = raw["is_active"] as? Bool ?? false
+
+        // weekly_scoped identifies its model under scope.model.display_name.
+        let scopedModel = ((raw["scope"] as? [String: Any])?["model"] as? [String: Any])?["display_name"] as? String
+
+        let label: String
+        switch kind {
+        case .session: label = "Session"
+        case .weekly:  label = "Weekly"
+        case .model:   label = scopedModel ?? "Model"
+        case .other:   label = scopedModel ?? apiKind.capitalized
+        }
+
+        return UsageLimit(
+            id: "\(apiKind)-\(scopedModel ?? "")-\(index)",
+            kind: kind,
+            label: label,
+            percent: percent,
+            severity: severity,
+            resetsAt: resetsAt,
+            isActive: isActive
+        )
+    }
+
+    /// Build limits from the pre-`limits` response shape.
+    private static func parseLegacyWindows(_ json: [String: Any]) -> [UsageLimit] {
+        func window(_ key: String) -> (Double, Date?)? {
+            guard let dict = json[key] as? [String: Any] else { return nil }
+            let percent = (dict["utilization"] as? NSNumber)?.doubleValue ?? 0
+            let resets = (dict["resets_at"] as? String).flatMap(parseDate)
+            return (percent, resets)
+        }
+
+        // Severity is absent in this shape, so derive it from the percentage.
+        func severity(_ percent: Double) -> UsageLimit.Severity {
+            if percent >= 90 { return .critical }
+            if percent >= 75 { return .warning }
+            return .normal
+        }
+
+        var result: [UsageLimit] = []
+
+        if let (percent, resets) = window("five_hour") {
+            result.append(UsageLimit(id: "session", kind: .session, label: "Session",
+                                     percent: percent, severity: severity(percent),
+                                     resetsAt: resets, isActive: false))
+        }
+        if let (percent, resets) = window("seven_day") {
+            result.append(UsageLimit(id: "weekly", kind: .weekly, label: "Weekly",
+                                     percent: percent, severity: severity(percent),
+                                     resetsAt: resets, isActive: false))
+        }
+        for (key, label) in [("seven_day_opus", "Opus"), ("seven_day_sonnet", "Sonnet")] {
+            guard let (percent, resets) = window(key), percent > 0 else { continue }
+            result.append(UsageLimit(id: key, kind: .model, label: label,
+                                     percent: percent, severity: severity(percent),
+                                     resetsAt: resets, isActive: false))
+        }
+
+        return result
+    }
+
+    /// Extra-usage credit spend.
+    ///
+    /// Amounts are in minor units (cents) in both shapes. `extra_usage.used_credits`
+    /// is already in cents despite being a float — an earlier version scaled it by
+    /// 100 again and showed $139.19 as "$13919". A missing `limit` means the account
+    /// has no spend cap, not a cap of zero.
+    private static func parseSpend(_ json: [String: Any]) -> CreditSpend? {
+        let extra = json["extra_usage"] as? [String: Any]
+
+        if let spend = json["spend"] as? [String: Any],
+           let used = spend["used"] as? [String: Any] {
+            let limit = spend["limit"] as? [String: Any]
+            return CreditSpend(
+                usedMinor: (used["amount_minor"] as? NSNumber)?.intValue ?? 0,
+                limitMinor: (limit?["amount_minor"] as? NSNumber)?.intValue,
+                exponent: (used["exponent"] as? NSNumber)?.intValue ?? 2,
+                isEnabled: spend["enabled"] as? Bool ?? false,
+                disabledReason: spend["disabled_reason"] as? String,
+                userDisabled: extra?["user_disabled"] as? Bool ?? false
+            )
+        }
+
+        guard let extra else { return nil }
+        return CreditSpend(
+            usedMinor: Int(((extra["used_credits"] as? NSNumber)?.doubleValue ?? 0).rounded()),
+            limitMinor: (extra["monthly_limit"] as? NSNumber)?.intValue,
+            exponent: (extra["decimal_places"] as? NSNumber)?.intValue ?? 2,
+            isEnabled: extra["is_enabled"] as? Bool ?? false,
+            disabledReason: extra["disabled_reason"] as? String,
+            userDisabled: extra["user_disabled"] as? Bool ?? false
+        )
+    }
+
+    /// Any top-level window carrying a dollar limit. These appear under internal
+    /// codenames, so they are matched by shape rather than by key.
+    private static func parseAllowances(_ json: [String: Any]) -> [DollarAllowance] {
+        json.compactMap { key, value -> DollarAllowance? in
+            guard let dict = value as? [String: Any],
+                  let limit = (dict["limit_dollars"] as? NSNumber)?.doubleValue, limit > 0 else { return nil }
+            return DollarAllowance(
+                id: key,
+                usedDollars: (dict["used_dollars"] as? NSNumber)?.doubleValue ?? 0,
+                limitDollars: limit,
+                resetsAt: (dict["resets_at"] as? String).flatMap(parseDate)
+            )
+        }
+        .sorted { $0.id < $1.id }
+    }
+
+    /// "This week's usage by product", as shown on claude.ai.
+    private static func parseBreakdown(_ json: [String: Any]) -> [ProductShare] {
+        guard let breakdown = json["seven_day_breakdown"] as? [String: Any],
+              let rows = breakdown["rows"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { row in
+            guard let key = row["key"] as? String,
+                  let name = row["display_name"] as? String else { return nil }
+            return ProductShare(id: key, name: name, percent: (row["percent"] as? NSNumber)?.doubleValue ?? 0)
         }
     }
 
-    /// Stop polling
-    func stopPolling() {
-        refreshTimer?.invalidate()
-        refreshTimer = nil
+    /// The API sometimes omits fractional seconds, so accept both forms.
+    private static func parseDate(_ string: String) -> Date? {
+        let withFraction = ISO8601DateFormatter()
+        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = withFraction.date(from: string) { return date }
+
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: string)
     }
 
-    /// Manual refresh
-    func refresh() {
-        Task { await fetchUsageData() }
-    }
-}
+    // MARK: Authentication
 
-// MARK: - WebView Login Coordinator
+    func signIn(sessionKey: String) {
+        let trimmed = sessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
 
-/// Coordinates WebView login to capture session cookie
-final class ClaudeLoginCoordinator: NSObject, WKNavigationDelegate {
-    var onSessionCaptured: ((String, String?) -> Void)?
-    var onLoginCancelled: (() -> Void)?
-
-    private weak var webView: WKWebView?
-
-    func setupWebView(_ webView: WKWebView) {
-        self.webView = webView
-        webView.navigationDelegate = self
+        Keychain.save(account: ClaudeCredentials.account, data: data)
+        sessionCookie = trimmed
+        organizationId = nil
+        isAuthenticated = true
+        consecutiveFailures = 0
+        credentialRejected = false
+        restartPolling(reason: "signed in")
     }
 
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        // Check if we're on the main Claude page (logged in)
-        if let url = webView.url, url.host == "claude.ai" {
-            // Check for session cookie
-            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
-                for cookie in cookies {
-                    if cookie.name == "sessionKey" && cookie.domain.contains("claude.ai") {
-                        // Try to get organization ID from page
-                        self?.extractOrganizationId(from: webView) { orgId in
-                            self?.onSessionCaptured?(cookie.value, orgId)
-                        }
-                        return
-                    }
-                }
-            }
-        }
-    }
-
-    private func extractOrganizationId(from webView: WKWebView, completion: @escaping (String?) -> Void) {
-        // Try to extract org ID from page state or make API call
-        let script = """
-        (function() {
-            try {
-                // Try to find org ID in window state
-                if (window.__NEXT_DATA__ && window.__NEXT_DATA__.props) {
-                    return JSON.stringify(window.__NEXT_DATA__.props);
-                }
-                return null;
-            } catch(e) {
-                return null;
-            }
-        })()
-        """
-
-        webView.evaluateJavaScript(script) { result, error in
-            if let jsonString = result as? String,
-               let data = jsonString.data(using: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                // Try to find organization UUID in the response
-                if let pageProps = json["pageProps"] as? [String: Any],
-                   let org = pageProps["organization"] as? [String: Any],
-                   let uuid = org["uuid"] as? String {
-                    completion(uuid)
-                    return
-                }
-            }
-            completion(nil)
-        }
+    func signOut() {
+        Keychain.delete(account: ClaudeCredentials.account)
+        UserDefaults.standard.removeObject(forKey: Self.organizationIdKey)
+        sessionCookie = nil
+        organizationId = nil
+        isAuthenticated = false
+        usageData = ClaudeUsageData()
+        consecutiveFailures = 0
+        credentialRejected = false
+        restartPolling(reason: "signed out")
     }
 }

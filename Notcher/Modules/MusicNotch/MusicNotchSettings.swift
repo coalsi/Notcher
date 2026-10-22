@@ -2,7 +2,7 @@
 //  MusicNotchSettings.swift
 //  Notcher
 //
-//  Settings for MusicNotch module
+//  Settings for the MusicNotch module.
 //
 
 import SwiftUI
@@ -12,9 +12,9 @@ enum MusicSizePreset: String, CaseIterable {
 
     var displayName: String {
         switch self {
-        case .small: return "Small"
-        case .medium: return "Medium"
-        case .large: return "Large"
+        case .small:      return "Small"
+        case .medium:     return "Medium"
+        case .large:      return "Large"
         case .extraLarge: return "Extra Large"
         }
     }
@@ -73,15 +73,6 @@ enum MusicSizePreset: String, CaseIterable {
         }
     }
 
-    var bottomCornerRadius: CGFloat {
-        switch self {
-        case .small: return 12
-        case .medium: return 16
-        case .large: return 20
-        case .extraLarge: return 24
-        }
-    }
-
     var horizontalPadding: CGFloat {
         switch self {
         case .small: return 8
@@ -94,80 +85,37 @@ enum MusicSizePreset: String, CaseIterable {
     var bottomPadding: CGFloat {
         switch self {
         case .small: return 4
+        default: return 6
+        }
+    }
+
+    var artworkCornerRadius: CGFloat {
+        switch self {
+        case .small: return 4
         case .medium: return 6
-        case .large: return 6
-        case .extraLarge: return 6
+        case .large: return 8
+        case .extraLarge: return 10
         }
     }
 }
 
-enum MusicTextAlignment: String, CaseIterable {
-    case leading, center, trailing
-
-    var displayName: String {
-        switch self {
-        case .leading: return "Left"
-        case .center: return "Center"
-        case .trailing: return "Right"
-        }
-    }
-
-    var horizontalAlignment: HorizontalAlignment {
-        switch self {
-        case .leading: return .leading
-        case .center: return .center
-        case .trailing: return .trailing
-        }
-    }
-
-    var alignment: Alignment {
-        switch self {
-        case .leading: return .leading
-        case .center: return .center
-        case .trailing: return .trailing
-        }
-    }
-}
-
+@MainActor
 final class MusicNotchSettings: ObservableObject {
-    private static let sizeKey = "musicNotch.sizePreset"
-    private static let alignmentKey = "musicNotch.textAlignment"
-    private static let migrationKey = "musicNotch.migrated"
+    private static let sizeKey = "notcher.musicnotch.sizePreset"
+    private static let alignmentKey = "notcher.musicnotch.textAlignment"
 
-    // Legacy keys (pre-1.1)
-    private static let legacySizeKey = "notchSizePreset"
-    private static let legacyAlignmentKey = "notchTextAlignment"
-
-    @Published var sizePreset: MusicSizePreset {
-        didSet { save() }
-    }
-
-    @Published var textAlignment: MusicTextAlignment {
-        didSet { save() }
-    }
+    @Published var sizePreset: MusicSizePreset { didSet { persist() } }
+    @Published var textAlignment: NotchTextAlignment { didSet { persist() } }
 
     init() {
-        // One-time migration from legacy keys
-        if !UserDefaults.standard.bool(forKey: Self.migrationKey) {
-            if let legacySize = UserDefaults.standard.string(forKey: Self.legacySizeKey) {
-                UserDefaults.standard.set(legacySize, forKey: Self.sizeKey)
-                UserDefaults.standard.removeObject(forKey: Self.legacySizeKey)
-            }
-            if let legacyAlign = UserDefaults.standard.string(forKey: Self.legacyAlignmentKey) {
-                UserDefaults.standard.set(legacyAlign, forKey: Self.alignmentKey)
-                UserDefaults.standard.removeObject(forKey: Self.legacyAlignmentKey)
-            }
-            UserDefaults.standard.set(true, forKey: Self.migrationKey)
-        }
+        let size = UserDefaults.standard.string(forKey: Self.sizeKey) ?? ""
+        sizePreset = MusicSizePreset(rawValue: size) ?? .medium
 
-        let sizeRaw = UserDefaults.standard.string(forKey: Self.sizeKey) ?? MusicSizePreset.medium.rawValue
-        self.sizePreset = MusicSizePreset(rawValue: sizeRaw) ?? .medium
-
-        let alignRaw = UserDefaults.standard.string(forKey: Self.alignmentKey) ?? MusicTextAlignment.leading.rawValue
-        self.textAlignment = MusicTextAlignment(rawValue: alignRaw) ?? .leading
+        let align = UserDefaults.standard.string(forKey: Self.alignmentKey) ?? ""
+        textAlignment = NotchTextAlignment(rawValue: align) ?? .leading
     }
 
-    func save() {
+    private func persist() {
         UserDefaults.standard.set(sizePreset.rawValue, forKey: Self.sizeKey)
         UserDefaults.standard.set(textAlignment.rawValue, forKey: Self.alignmentKey)
     }

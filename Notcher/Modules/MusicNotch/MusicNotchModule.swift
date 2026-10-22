@@ -2,173 +2,127 @@
 //  MusicNotchModule.swift
 //  Notcher
 //
-//  MusicNotch module - displays currently playing music
+//  Shows the current Music.app track in a notch.
 //
 
 import SwiftUI
 import Combine
-import AppKit
 
-final class MusicNotchModule: NotcherModule, ObservableObject {
-    let id = "musicnotch"
-    let name = "MusicNotch"
-    let icon = "music.note"
-    let category: ModuleCategory = .notch
-
-    @Published var isEnabled = false
-
-    @Published var assignedDisplayID: CGDirectDisplayID {
-        didSet {
-            UserDefaults.standard.set(Int(assignedDisplayID), forKey: "notcher.musicnotch.displayID")
-            // If active, move to new display
-            if isEnabled {
-                deactivate()
-                activate()
-            }
-        }
-    }
-
-    private let manager = MusicNowPlayingManager()
-    private let settings = MusicNotchSettings()
-    private var windowController: NotchWindowController?
+@MainActor
+final class MusicNotchModule: NotchModule {
+    let settings = MusicNotchSettings()
+    private let manager = NowPlayingManager()
     private var cancellables = Set<AnyCancellable>()
 
     init() {
-        // Load saved display ID
-        if let savedID = UserDefaults.standard.object(forKey: "notcher.musicnotch.displayID") as? Int {
-            self.assignedDisplayID = CGDirectDisplayID(savedID)
-        } else {
-            self.assignedDisplayID = CGMainDisplayID()
-        }
+        super.init(
+            id: "musicnotch",
+            name: "Music",
+            icon: "music.note",
+            displayIDKey: "notcher.musicnotch.displayID"
+        )
 
-        // Only observe size changes (need to resize window) - text alignment handled by SwiftUI
-        settings.$sizePreset
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.updateWindowSize() }
+        settings.objectWillChange
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.setNeedsReconcile() }
+            }
+            .store(in: &cancellables)
+
+        // Keep the menu's status line in step with the current track.
+        manager.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
     }
 
-    func activate() {
-        Task {
-            await manager.requestAuthorization()
-        }
-
-        let contentView = MusicNotchView(manager: manager, settings: settings)
-        windowController = NotchWindowController(contentView: AnyView(contentView), displayID: assignedDisplayID)
-        updateWindowSize()
-        windowController?.showNotchWindow()
-    }
-
-    func deactivate() {
-        windowController?.hideNotchWindow()
-        windowController = nil
-        manager.stopObserving()
-    }
-
-    private func updateWindowSize() {
-        guard windowController != nil else { return }
+    override func currentMetrics() -> NotchMetrics {
         let preset = settings.sizePreset
-        windowController?.updateSize(
+        return NotchMetrics(
             width: preset.notchWidth,
             height: preset.notchHeight,
             earSize: preset.earSize,
-            bottomCornerRadius: preset.bottomCornerRadius
+            // Matches the OS window radius regardless of notch size.
+            bottomCornerRadius: SystemAppearance.windowCornerRadius
         )
     }
 
-    @ViewBuilder
-    var quickSettingsView: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // Display picker
-            HStack {
-                Text("Display")
-                    .font(.system(size: 12))
-                    .foregroundColor(.secondary)
-                Spacer()
-                Picker("", selection: Binding(
-                    get: { self.assignedDisplayID },
-                    set: { self.assignedDisplayID = $0 }
-                )) {
-                    ForEach(NSScreen.screens, id: \.displayID) { screen in
-                        Text(screen.localizedName).tag(screen.displayID)
-                    }
-                }
-                .pickerStyle(.menu)
-                .frame(width: 120)
-            }
-
-            // Size picker
-            HStack {
-                Text("Size")
-                    .font(.system(size: 12))
-                    .foregroundColor(.secondary)
-                Spacer()
-                Picker("", selection: Binding(
-                    get: { self.settings.sizePreset },
-                    set: { self.settings.sizePreset = $0 }
-                )) {
-                    ForEach(MusicSizePreset.allCases, id: \.self) { preset in
-                        Text(preset.displayName).tag(preset)
-                    }
-                }
-                .pickerStyle(.menu)
-                .frame(width: 120)
-            }
-
-            // Text alignment picker
-            HStack {
-                Text("Alignment")
-                    .font(.system(size: 12))
-                    .foregroundColor(.secondary)
-                Spacer()
-                Picker("", selection: Binding(
-                    get: { self.settings.textAlignment },
-                    set: { self.settings.textAlignment = $0 }
-                )) {
-                    ForEach(MusicTextAlignment.allCases, id: \.self) { align in
-                        Text(align.displayName).tag(align)
-                    }
-                }
-                .pickerStyle(.menu)
-                .frame(width: 120)
-            }
-        }
+    override func makeContentView() -> AnyView {
+        AnyView(MusicNotchView(manager: manager, settings: settings))
     }
 
-    @ViewBuilder
-    var settingsView: some View {
-        Form {
-            Section("Display") {
-                Picker("Monitor", selection: Binding(
-                    get: { self.assignedDisplayID },
-                    set: { self.assignedDisplayID = $0 }
+    /// Only listen to Music.app while the notch is visible.
+    override func moduleDidBecomeVisible() {
+        manager.startObserving()
+    }
+
+    override func moduleDidBecomeHidden() {
+        manager.stopObserving()
+    }
+
+    // MARK: Menu presentation
+
+    override var status: ModuleStatus {
+        guard isEnabled else { return .off }
+        guard let title = manager.title else {
+            return notchStatus(detail: "Not playing")
+        }
+        let detail = manager.artist.map { "\(title) — \($0)" } ?? title
+        return notchStatus(detail: detail)
+    }
+
+    override var detailView: AnyView {
+        AnyView(MusicDetail(module: self))
+    }
+
+    var nowPlaying: NowPlayingManager { manager }
+}
+
+// MARK: - Settings page
+
+private struct MusicDetail: View {
+    @ObservedObject var module: MusicNotchModule
+    @ObservedObject private var coordinator = DisplayCoordinator.shared
+    @ObservedObject private var settings: MusicNotchSettings
+
+    init(module: MusicNotchModule) {
+        self.module = module
+        self.settings = module.settings
+    }
+
+    var body: some View {
+        MenuSection("Placement") {
+            MenuRow("Display") {
+                Picker("", selection: Binding(
+                    get: { module.assignedDisplayID },
+                    set: { module.assignedDisplayID = $0 }
                 )) {
-                    ForEach(NSScreen.screens, id: \.displayID) { screen in
-                        Text(screen.localizedName).tag(screen.displayID)
+                    ForEach(module.selectableDisplays(coordinator.topology)) { display in
+                        Text(display.name).tag(display.id)
                     }
                 }
+                .pickerStyle(.menu)
             }
 
-            Section("Appearance") {
-                Picker("Size", selection: Binding(
-                    get: { self.settings.sizePreset },
-                    set: { self.settings.sizePreset = $0 }
-                )) {
-                    ForEach(MusicSizePreset.allCases, id: \.self) { preset in
-                        Text(preset.displayName).tag(preset)
+            MenuRow("Size") {
+                Picker("", selection: $settings.sizePreset) {
+                    ForEach(MusicSizePreset.allCases, id: \.self) {
+                        Text($0.displayName).tag($0)
                     }
                 }
-
-                Picker("Text Alignment", selection: Binding(
-                    get: { self.settings.textAlignment },
-                    set: { self.settings.textAlignment = $0 }
-                )) {
-                    ForEach(MusicTextAlignment.allCases, id: \.self) { align in
-                        Text(align.displayName).tag(align)
-                    }
-                }
+                .pickerStyle(.menu)
             }
+
+            MenuRow("Text alignment") {
+                Picker("", selection: $settings.textAlignment) {
+                    ForEach(NotchTextAlignment.allCases, id: \.self) {
+                        Text($0.displayName).tag($0)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
+        }
+
+        MenuSection("Source") {
+            MenuFootnote("Reads what Apple Music is playing. macOS will ask for permission to control Music the first time this is switched on.")
         }
     }
 }

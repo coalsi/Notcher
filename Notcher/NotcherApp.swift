@@ -2,14 +2,15 @@
 //  NotcherApp.swift
 //  Notcher
 //
-//  Unified menu bar app for display customization modules
+//  Entry point. Notcher is a menu bar agent (LSUIElement), so it defines no
+//  scenes — all UI is created by the delegate.
 //
 
 import SwiftUI
 
 @main
 struct NotcherApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
         Settings {

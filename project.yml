@@ -2,14 +2,16 @@ name: Notcher
 options:
   bundleIdPrefix: com.notcher
   deploymentTarget:
-    macOS: "12.0"
-  xcodeVersion: "15.0"
+    macOS: "14.0"
+  createIntermediateGroups: true
   generateEmptyDirectories: true
 
 settings:
   base:
-    SWIFT_VERSION: "5.9"
-    MACOSX_DEPLOYMENT_TARGET: "12.0"
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    DEAD_CODE_STRIPPING: true
 
 targets:
   Notcher:
@@ -19,6 +21,9 @@ targets:
       - path: Notcher
         excludes:
           - "**/.DS_Store"
+    configFiles:
+      Debug: Signing.xcconfig
+      Release: Signing.xcconfig
     settings:
       base:
         INFOPLIST_FILE: Notcher/Info.plist
@@ -27,10 +32,9 @@ targets:
         MARKETING_VERSION: "1.0"
         CURRENT_PROJECT_VERSION: "1"
         GENERATE_INFOPLIST_FILE: false
-        CODE_SIGN_STYLE: Automatic
         ENABLE_HARDENED_RUNTIME: true
+        ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: false
     entitlements:
       path: Notcher/Notcher.entitlements
       properties:
-        com.apple.security.app-sandbox: true
-        com.apple.security.network.client: true
+        com.apple.security.app-sandbox: false

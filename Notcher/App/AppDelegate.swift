@@ -2,108 +2,127 @@
 //  AppDelegate.swift
 //  Notcher
 //
-//  Main application delegate - manages menu bar and modules
+//  Application lifecycle: builds the status item and wires up the registry.
+//
+//  Note what is *absent* here: this delegate observes no display or power
+//  notifications. `DisplayCoordinator` owns those, and `ModuleRegistry` fans
+//  them out. In the previous app this class reacted to screen changes directly,
+//  competing with the modules' own handlers.
 //
 
 import AppKit
 import SwiftUI
-import Combine
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private let registry = ModuleRegistry.shared
-    private var cancellables = Set<AnyCancellable>()
+    private let log = Log.shared
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        setupModules()
+        log.install()
+
+        // Install-time hook: register the login item and exit without building
+        // any UI. SMAppService can only register the bundle it is called from,
+        // so this cannot be done from a script or another process.
+        if CommandLine.arguments.contains("--register-login-item") {
+            let registered = LaunchAtLogin.set(true)
+            log.log(.info, "Login item registration requested — \(registered ? "succeeded" : "failed")")
+            FileHandle.standardOutput.write(Data((registered ? "registered\n" : "failed\n").utf8))
+            log.flush()
+            exit(registered ? 0 : 1)
+        }
+
+        Migration.runIfNeeded()
+
+        DisplayCoordinator.shared.start()
+
+        registry.register(ClaudeStatsModule(slot: .primary))
+        registry.register(ClaudeStatsModule(slot: .secondary))
+        registry.register(MusicNotchModule())
+        registry.register(CornerRadiusModule())
+        registry.start()
+
+        CursorConcealer.shared.start()
+
         setupStatusItem()
-        setupObservers()
+
+        ScreenshotExporter.runIfRequested(registry: registry)
+
+        log.log(.info, "Startup complete — \(registry.modules.count) modules")
     }
 
-    private func setupModules() {
-        registry.register(MusicNotchModule())
-        registry.register(ClaudeStatsModule())
-        registry.register(CornerRadiusModule())
+    func applicationWillTerminate(_ notification: Notification) {
+        // Before anything else: never leave the user without a pointer.
+        CursorConcealer.shared.stop()
+        registry.teardownAll()
+        log.log(.info, "Notcher terminating")
     }
+
+    // MARK: - Status item
 
     private func setupStatusItem() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-
-        if let button = statusItem?.button {
-            button.image = createNotcherMenuBarIcon()
-            button.action = #selector(togglePopover)
-            button.target = self
-        }
-    }
-
-    private func setupObservers() {
-        // Display configuration changes
-        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
-            .sink { [weak self] _ in
-                self?.handleDisplayChange()
-            }
-            .store(in: &cancellables)
-
-        // Sleep/Wake
-        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
-            .sink { [weak self] _ in
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                    self?.handleWake()
-                }
-            }
-            .store(in: &cancellables)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.image = makeMenuBarIcon()
+        item.button?.action = #selector(togglePopover)
+        item.button?.target = self
+        statusItem = item
     }
 
     @objc private func togglePopover() {
-        if let popover = popover, popover.isShown {
-            popover.close()
+        if let popover, popover.isShown {
+            closePopover()
         } else {
             showPopover()
         }
     }
 
-    private func showPopover() {
+    /// Build the popover once and keep it.
+    ///
+    /// Recreating it per open discarded the SwiftUI state inside and forced a
+    /// fresh layout pass each time. `contentSize` is set once and never
+    /// changes, and `sizingOptions` is deliberately *not* used — letting the
+    /// popover size itself to its content is what allowed it to resize, and
+    /// therefore jump, while the content animated.
+    private func makePopover() -> NSPopover {
+        let hosting = NSHostingController(
+            rootView: NotcherMenuView(registry: registry)
+        )
+        hosting.view.frame.size = NSSize(
+            width: MenuMetrics.width,
+            height: MenuMetrics.height
+        )
+
         let popover = NSPopover()
-        popover.contentSize = NSSize(width: 320, height: 400)
         popover.behavior = .transient
-        popover.animates = true
+        popover.animates = false
+        popover.contentSize = NSSize(width: MenuMetrics.width, height: MenuMetrics.height)
+        popover.contentViewController = hosting
+        popover.delegate = self
+        return popover
+    }
 
-        let menuView = NotcherMenuView(registry: registry) {
-            popover.close()
-        }
-        popover.contentViewController = NSHostingController(rootView: menuView)
+    private func showPopover() {
+        guard let button = statusItem?.button else { return }
 
-        if let button = statusItem?.button {
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        }
-
+        let popover = self.popover ?? makePopover()
         self.popover = popover
+
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
 
-    private func handleDisplayChange() {
-        // Notify active notch modules of display change
-        for (_, module) in registry.activeNotchModules {
-            module.deactivate()
-            module.activate()
-        }
-        // Notify active effect modules
-        for module in registry.effectModules where module.isEnabled {
-            module.deactivate()
-            module.activate()
-        }
+    private func closePopover() {
+        popover?.performClose(nil)
     }
+}
 
-    private func handleWake() {
-        // Refresh all active notch modules after wake (deactivate first to avoid leaking windows)
-        for (_, module) in registry.activeNotchModules {
-            module.deactivate()
-            module.activate()
-        }
-        // Refresh active effect modules
-        for module in registry.effectModules where module.isEnabled {
-            module.deactivate()
-            module.activate()
-        }
+// MARK: - NSPopoverDelegate
+
+extension AppDelegate: NSPopoverDelegate {
+    /// Start each session at the module list rather than wherever the menu was
+    /// last dismissed.
+    func popoverDidClose(_ notification: Notification) {
+        MenuNavigation.shared.reset()
     }
 }
