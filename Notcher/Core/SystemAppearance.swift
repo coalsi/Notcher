@@ -2,8 +2,8 @@
 //  SystemAppearance.swift
 //  Notcher
 //
-//  System-matched geometry, so Notcher's shapes agree with the OS rather than
-//  using hand-picked numbers.
+//  The corner radius macOS gives its windows, for Corner Radius's
+//  "Match macOS" size.
 //
 
 import AppKit
@@ -18,9 +18,6 @@ enum SystemAppearance {
     private static var cachedWindowCornerRadius: CGFloat?
 
     /// The corner radius macOS currently uses for standard windows.
-    ///
-    /// Every rounded corner Notcher draws derives from this, so the notch and
-    /// the screen-corner overlays match the windows sitting next to them.
     static var windowCornerRadius: CGFloat {
         if let cachedWindowCornerRadius { return cachedWindowCornerRadius }
         let value = measuredWindowCornerRadius() ?? fallbackWindowCornerRadius

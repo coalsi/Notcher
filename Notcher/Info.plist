@@ -15,17 +15,24 @@
 	<key>CFBundlePackageType</key>
 	<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
+	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>Notcher communicates with Music.app to show what is currently playing.</string>
-	<key>NSAppleMusicUsageDescription</key>
-	<string>Notcher displays your currently playing song from Apple Music.</string>
+	<string>Notcher asks Music what is playing, and for its artwork, to show it in the notch and the dock.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>macOS only tells apps the name of your Wi-Fi network if they have location access. Notcher uses it to show the network name in the dock and nothing else.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>macOS only tells apps the name of your Wi-Fi network if they have location access. Notcher uses it to show the network name in the dock and nothing else.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

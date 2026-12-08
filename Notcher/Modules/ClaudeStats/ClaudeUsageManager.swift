@@ -2,34 +2,40 @@
 //  ClaudeUsageManager.swift
 //  Notcher
 //
-//  Fetches Claude usage data and shares it between the notch slots.
+//  Fetches Claude usage for the one signed-in account, for every display.
 //
-//  Polling differs from the previous version in three ways that matter:
+//  How polling behaves, and why:
 //
 //  1. Subscribers are tracked by token, each carrying its own interval, and the
-//     poll runs at the *shortest* one. A plain reference count meant whichever
-//     slot subscribed first silently dictated the interval for both.
-//  2. Repeated failures back off exponentially instead of stopping polling
-//     permanently. Previously three consecutive failures — easily caused by a
-//     laptop sleeping through a poll — froze the display until a manual refresh.
+//     poll runs at the *shortest* one.
+//  2. Repeated failures back off exponentially; polling never stops for good.
+//     A laptop sleeping through a few polls must not freeze the display.
 //  3. The poll loop is a cancellable Task rather than a Timer, so it cannot be
-//     orphaned by a subscriber churn and leaves nothing behind when it stops.
+//     orphaned by subscriber churn and leaves nothing behind when it stops.
 //  4. A rejected request never deletes the stored session key. Only an explicit
 //     Sign out clears the Keychain. Claude intermittently answers 401/403 to a
 //     valid key — bot protection and rate limiting both look like this — and
-//     discarding the credential on the first one forced a manual re-entry of
-//     the *same* key the following morning.
+//     discarding the credential on the first one forces the *same* key to be
+//     entered again by hand.
+//  5. A reply is used only if nothing has changed since it was asked for: a
+//     slow one arriving after a sign-out, or after a newer request, is dropped.
 //
 
 import Foundation
-import Combine
-import SwiftUI
 
 
 /// A response the API rejected, keeping the status code so the cause is
 /// distinguishable. Previously 401 and 403 collapsed into one error, which made
 /// bot-protection and rate-limit responses indistinguishable from a genuinely
 /// invalid session key.
+enum ClaudeCredentials {
+    /// Where the session key is kept in the Keychain. Not "claude-session":
+    /// early builds left an item under that name whose access list belongs to
+    /// a binary that no longer exists, so it can be neither read nor replaced
+    /// without a prompt.
+    static let account = "claude-session-v2"
+}
+
 enum ClaudeAPIError: LocalizedError, Equatable {
     /// The server rejected the session key.
     case unauthorized
@@ -37,20 +43,16 @@ enum ClaudeAPIError: LocalizedError, Equatable {
     /// limiting, and routinely transient.
     case forbidden
     case badStatus(Int)
+    /// Answered, but not with usage: a sign-in page, an error document, or a
+    /// shape this version does not know.
+    case unreadable
 
     var errorDescription: String? {
         switch self {
-        case .unauthorized:      return "Claude rejected the saved session key"
+        case .unauthorized:      return "Claude rejected the saved session key (401)"
         case .forbidden:         return "Claude refused the request (403)"
         case .badStatus(let c):  return "Claude returned HTTP \(c)"
-        }
-    }
-
-    var statusCode: Int {
-        switch self {
-        case .unauthorized:     return 401
-        case .forbidden:        return 403
-        case .badStatus(let c): return c
+        case .unreadable:        return "Claude sent a reply Notcher could not read"
         }
     }
 }
@@ -67,10 +69,16 @@ final class ClaudeUsageManager: ObservableObject {
     /// Claude is rejecting the saved key. The key is still stored — this only
     /// tells the UI that it may need refreshing.
     @Published private(set) var credentialRejected = false
+    /// The key in use could not be written to the Keychain, so it will be gone
+    /// when Notcher next starts.
+    @Published private(set) var credentialUnsaved = false
     @Published private(set) var usageData = ClaudeUsageData()
 
     private var sessionCookie: String?
     private var organizationId: String?
+    /// Counts requests and account changes. Whatever was asked for under an
+    /// older count is out of date by the time it answers.
+    private var generation = 0
 
     /// Active subscribers and their requested intervals.
     private var subscriptions: [UUID: TimeInterval] = [:]
@@ -102,24 +110,15 @@ final class ClaudeUsageManager: ObservableObject {
     /// answered. Now the app starts normally and simply shows "Not signed in"
     /// until the read completes.
     private func loadCredentialInBackground() {
+        let asked = generation
         Task { [weak self] in
-            let data = await Task.detached(priority: .utility) { () -> Data? in
-                if let current = Keychain.load(account: ClaudeCredentials.account) {
-                    return current
-                }
-                // One-time handoff from the interim "Notched" build. Its copy is
-                // removed only after the new copy has been written and read back.
-                if let interim = Keychain.load(account: "claude-session", service: Migration.interimDomain) {
-                    if Keychain.save(account: ClaudeCredentials.account, data: interim) {
-                        Keychain.delete(account: "claude-session", service: Migration.interimDomain)
-                    }
-                    return interim
-                }
-                return nil
+            let data = await Task.detached(priority: .utility) {
+                Keychain.load(account: ClaudeCredentials.account)
             }.value
 
-            guard let self,
-                  let data,
+            // Signing in or out while the read was blocked wins over it.
+            guard let self, asked == self.generation else { return }
+            guard let data,
                   let cookie = String(data: data, encoding: .utf8),
                   !cookie.isEmpty
             else {
@@ -220,20 +219,23 @@ final class ClaudeUsageManager: ObservableObject {
     private func fetch() async {
         guard let cookie = sessionCookie else { return }
 
+        generation += 1
+        let asked = generation
         isLoading = true
 
         do {
-            if organizationId == nil {
-                organizationId = try await fetchOrganizationId(cookie: cookie)
-                UserDefaults.standard.set(organizationId, forKey: Self.organizationIdKey)
+            let orgId: String
+            if let known = organizationId {
+                orgId = known
+            } else {
+                orgId = try await fetchOrganizationId(cookie: cookie)
+                guard asked == generation else { return }
+                organizationId = orgId
+                UserDefaults.standard.set(orgId, forKey: Self.organizationIdKey)
             }
-            guard let orgId = organizationId else { throw URLError(.badServerResponse) }
 
-            async let usageTask = fetchUsage(cookie: cookie, orgId: orgId)
-            async let planTask = fetchPlanName(cookie: cookie, orgId: orgId)
-
-            var result = try await usageTask
-            result.planDisplayName = try? await planTask
+            let result = try await fetchUsage(cookie: cookie, orgId: orgId)
+            guard asked == generation else { return }
 
             usageData = result
             if let spend = result.spend {
@@ -245,34 +247,29 @@ final class ClaudeUsageManager: ObservableObject {
 
             if consecutiveFailures > 0 {
                 Log.shared.log(.info, "Claude fetch recovered after \(consecutiveFailures) failure(s)")
+                // The poll loop reads this before each wait, so the normal
+                // cadence resumes by itself.
                 consecutiveFailures = 0
-                // Return to the normal cadence now that the API is answering.
-                restartPolling(reason: "recovered")
             }
         } catch {
+            guard asked == generation else { return }
             isLoading = false
+
+            // Cancelled is not refused: polling was stopped or restarted
+            // under the request.
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                return
+            }
+
             consecutiveFailures += 1
             lastError = error.localizedDescription
-
-            // The stored key is never deleted here. An earlier version signed
-            // out on any 401 or 403, which destroyed a perfectly good key the
-            // first time Claude returned a transient rejection — observed three
-            // times over a week, each needing the *same* key re-entered by hand
-            // the next morning. Rejections are now treated as retryable: the
-            // credential is kept, polling backs off, and only an explicit
-            // Sign out clears the Keychain.
-            if let apiError = error as? ClaudeAPIError {
-                credentialRejected = (apiError == .unauthorized)
-                Log.shared.log(
-                    .warn,
-                    "Claude fetch rejected with HTTP \(apiError.statusCode) (\(consecutiveFailures)x) — keeping saved key, retrying in \(Int(nextDelay(base: effectiveInterval)))s"
-                )
-            } else {
-                Log.shared.log(
-                    .warn,
-                    "Claude fetch failed (\(consecutiveFailures)x): \(error.localizedDescription) — retrying in \(Int(nextDelay(base: effectiveInterval)))s"
-                )
-            }
+            // A rejection is treated like any other failure: the key is kept
+            // and polling backs off. See the note at the top of this file.
+            credentialRejected = (error as? ClaudeAPIError) == .unauthorized
+            Log.shared.log(
+                .warn,
+                "Claude fetch failed (\(consecutiveFailures)x): \(error.localizedDescription) — keeping the saved key, retrying in \(Int(nextDelay(base: effectiveInterval)))s"
+            )
         }
     }
 
@@ -315,25 +312,7 @@ final class ClaudeUsageManager: ObservableObject {
 
         let (data, response) = try await Self.session.data(for: request)
         try Self.validate(response)
-        return Self.parseUsage(data)
-    }
-
-    private func fetchPlanName(cookie: String, orgId: String) async throws -> String? {
-        guard let url = URL(string: "https://claude.ai/api/organizations/\(orgId)/subscription_details") else {
-            return nil
-        }
-
-        let (data, response) = try await Self.session.data(for: authorizedRequest(url, cookie: cookie))
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
-
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-
-        let raw = (json["plan"] as? [String: Any])?["name"] as? String
-            ?? json["plan_name"] as? String
-            ?? json["type"] as? String
-            ?? json["tier"] as? String
-
-        return raw.map(Self.formatPlanName)
+        return try Self.parseUsage(data)
     }
 
     private static func validate(_ response: URLResponse) throws {
@@ -346,32 +325,23 @@ final class ClaudeUsageManager: ObservableObject {
         }
     }
 
-    static func formatPlanName(_ name: String) -> String {
-        let lower = name.lowercased()
-        if lower.contains("max") {
-            if lower.contains("200") { return "Max $200" }
-            if lower.contains("100") { return "Max $100" }
-            return "Max"
-        }
-        if lower.contains("pro") { return "Pro" }
-        if lower.contains("free") { return "Free" }
-        if lower.contains("team") { return "Team" }
-        if lower.contains("enterprise") { return "Enterprise" }
-        return name.capitalized
-    }
+    /// At least one of these is in every usage payload, old shape or new.
+    private static let usageKeys = ["limits", "five_hour", "seven_day", "extra_usage", "spend"]
 
-    /// Parse the `/usage` payload. Each window may be absent or null.
     /// Parse the `/usage` payload.
     ///
     /// Prefers the `limits` array, which carries the API's own severity and
     /// active flag. Falls back to the older top-level windows when it is absent.
-    static func parseUsage(_ data: Data) -> ClaudeUsageData {
-        var usage = ClaudeUsageData()
-        usage.lastUpdated = Date()
-
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return usage
+    /// Throws for anything that is not a usage payload at all, so a sign-in
+    /// page served with a 200 counts as a failure rather than as "no usage".
+    static func parseUsage(_ data: Data, now: Date = Date()) throws -> ClaudeUsageData {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              usageKeys.contains(where: { json[$0] != nil }) else {
+            throw ClaudeAPIError.unreadable
         }
+
+        var usage = ClaudeUsageData()
+        usage.lastUpdated = now
 
         if let rawLimits = json["limits"] as? [[String: Any]], !rawLimits.isEmpty {
             usage.limits = rawLimits.enumerated().compactMap(parseLimit)
@@ -519,13 +489,8 @@ final class ClaudeUsageManager: ObservableObject {
 
     /// The API sometimes omits fractional seconds, so accept both forms.
     private static func parseDate(_ string: String) -> Date? {
-        let withFraction = ISO8601DateFormatter()
-        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFraction.date(from: string) { return date }
-
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: string)
+        (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(string))
+            ?? (try? Date.ISO8601FormatStyle().parse(string))
     }
 
     // MARK: Authentication
@@ -534,24 +499,31 @@ final class ClaudeUsageManager: ObservableObject {
         let trimmed = sessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
 
-        Keychain.save(account: ClaudeCredentials.account, data: data)
+        // Signed in for this run either way; the menu says if it won't last.
+        credentialUnsaved = !Keychain.save(account: ClaudeCredentials.account, data: data)
+        generation += 1
         sessionCookie = trimmed
         organizationId = nil
         isAuthenticated = true
         consecutiveFailures = 0
         credentialRejected = false
+        lastError = nil
         restartPolling(reason: "signed in")
     }
 
     func signOut() {
         Keychain.delete(account: ClaudeCredentials.account)
         UserDefaults.standard.removeObject(forKey: Self.organizationIdKey)
+        generation += 1
         sessionCookie = nil
         organizationId = nil
         isAuthenticated = false
+        isLoading = false
         usageData = ClaudeUsageData()
         consecutiveFailures = 0
         credentialRejected = false
+        credentialUnsaved = false
+        lastError = nil
         restartPolling(reason: "signed out")
     }
 }

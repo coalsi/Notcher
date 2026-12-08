@@ -10,6 +10,9 @@
 //  the maximum is the month's total. Recording started when this was added —
 //  earlier months cannot be recovered.
 //
+//  Months are UTC months, the same wherever the Mac is: bucketing by local
+//  time would file the last hours of one month's total under the next.
+//
 
 import Foundation
 
@@ -29,45 +32,61 @@ struct MonthlySpend: Codable, Identifiable, Equatable, Sendable {
 
     /// "October 2026"
     var title: String {
-        let parse = DateFormatter()
-        parse.dateFormat = "yyyy-MM"
-        parse.locale = Locale(identifier: "en_US_POSIX")
-        guard let date = parse.date(from: month) else { return month }
-        let show = DateFormatter()
-        show.dateFormat = "LLLL yyyy"
-        return show.string(from: date)
+        let parts = month.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 2,
+              let date = Self.calendar.date(from: DateComponents(year: parts[0], month: parts[1])) else { return month }
+        var style = Date.FormatStyle.dateTime.month(.wide).year()
+        style.timeZone = Self.calendar.timeZone
+        return date.formatted(style)
+    }
+
+    private static let calendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        return calendar
+    }()
+
+    /// The key of the month `date` falls in.
+    static func key(for date: Date) -> String {
+        let parts = calendar.dateComponents([.year, .month], from: date)
+        return String(format: "%04d-%02d", parts.year ?? 0, parts.month ?? 0)
     }
 }
 
 @MainActor
 final class SpendHistory: ObservableObject {
-    static let shared = SpendHistory()
+    /// Stored as a file rather than in UserDefaults so it survives a reset of
+    /// the app's preferences and is easy to back up or inspect.
+    static let shared = SpendHistory(
+        fileURL: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Notcher/spend-history.json")
+    )
 
     /// Newest first.
     @Published private(set) var months: [MonthlySpend] = []
 
-    /// Stored as a file rather than in UserDefaults so it survives a reset of
-    /// the app's preferences and is easy to back up or inspect.
-    private let fileURL: URL = {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Notcher", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("spend-history.json")
-    }()
+    private let fileURL: URL
 
-    private init() {
-        if let data = try? Data(contentsOf: fileURL),
-           let saved = try? { () throws -> [MonthlySpend] in
-               let decoder = JSONDecoder()
-               decoder.dateDecodingStrategy = .iso8601
-               return try decoder.decode([MonthlySpend].self, from: data)
-           }() {
-            months = saved.sorted { $0.month > $1.month }
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+        guard let data = try? Data(contentsOf: fileURL) else { return }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        do {
+            months = try decoder.decode([MonthlySpend].self, from: data).sorted { $0.month > $1.month }
+        } catch {
+            // The next save would replace a file that may still hold months
+            // of history a person could recover. Keep it, out of the way.
+            let aside = fileURL.deletingPathExtension().appendingPathExtension("unreadable.json")
+            try? FileManager.default.removeItem(at: aside)
+            try? FileManager.default.moveItem(at: fileURL, to: aside)
+            Log.shared.log(.warn, "Spend history could not be read (\(error.localizedDescription)) — kept as \(aside.lastPathComponent)")
         }
     }
 
     func record(_ spend: CreditSpend, at date: Date = Date()) {
-        let key = Self.monthKey(for: date)
+        let key = MonthlySpend.key(for: date)
 
         if let index = months.firstIndex(where: { $0.month == key }) {
             // Only ever grows within a month; ignore a lower reading.
@@ -90,16 +109,12 @@ final class SpendHistory: ObservableObject {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
+            try FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
             try encoder.encode(months).write(to: fileURL, options: .atomic)
         } catch {
             Log.shared.log(.warn, "Could not save spend history: \(error.localizedDescription)")
         }
-    }
-
-    private static func monthKey(for date: Date) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM"
-        f.locale = Locale(identifier: "en_US_POSIX")
-        return f.string(from: date)
     }
 }

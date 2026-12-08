@@ -13,8 +13,7 @@ import SwiftUI
 
 enum MenuMetrics {
     /// The popover never changes size. Both dimensions are fixed so no content
-    /// change can cause the window to resize, which is what made the old menu
-    /// jump.
+    /// change can cause the window to resize and the menu to jump.
     static let width: CGFloat = 320
     static let height: CGFloat = 392
 

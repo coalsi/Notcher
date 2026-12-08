@@ -33,8 +33,45 @@ targets:
         CURRENT_PROJECT_VERSION: "1"
         GENERATE_INFOPLIST_FILE: false
         ENABLE_HARDENED_RUNTIME: true
-        ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS: false
     entitlements:
       path: Notcher/Notcher.entitlements
       properties:
         com.apple.security.app-sandbox: false
+        # Now Playing asks Music.app for the current track and artwork.
+        com.apple.security.automation.apple-events: true
+        # macOS only reveals the Wi-Fi network's name to apps with location access.
+        com.apple.security.personal-information.location: true
+
+  # Logic tests. The bundle compiles the app's own sources rather than loading
+  # the app, so running them never launches Notcher or touches its settings.
+  NotcherTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Notcher
+        excludes:
+          - "**/.DS_Store"
+          - NotcherApp.swift
+          - Info.plist
+          - Notcher.entitlements
+      - path: NotcherTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.notcher.tests
+        GENERATE_INFOPLIST_FILE: true
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        DEVELOPMENT_TEAM: ""
+
+schemes:
+  Notcher:
+    build:
+      targets:
+        Notcher: all
+        NotcherTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - NotcherTests

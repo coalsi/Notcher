@@ -4,11 +4,21 @@
 //
 //  Base classes for Notcher modules.
 //
+//  Everything is switched on per display: a module holds the set of displays
+//  it is enabled on, and its settings are stored per display too. The menu
+//  opened on a monitor reads and writes that monitor's entries only.
+//
 //  Modules expose a single entry point, `reconcile(_:suspended:)`, which brings
 //  actual state in line with desired state. It is idempotent: calling it when
 //  nothing has changed does nothing. Every trigger — display change, wake,
 //  settings edit, enable/disable — routes through it, so there is exactly one
 //  code path that can move a window.
+//
+//  Notch modules are the exception in one respect: they do not own a window.
+//  They are widgets, and `NotchHostManager` lays the widgets enabled on a
+//  display side by side in that display's single notch. A widget can put
+//  controls in the notch (`notchControl`); clicks on them come back through
+//  `performNotchControl`.
 //
 
 import SwiftUI
@@ -21,7 +31,7 @@ struct ModuleStatus {
         case normal
         /// Switched off — de-emphasised.
         case muted
-        /// Needs attention, e.g. the assigned display is unplugged.
+        /// Needs attention.
         case warning
     }
 
@@ -36,48 +46,44 @@ struct ModuleStatus {
     static let off = ModuleStatus("Off", tone: .muted)
 }
 
-/// Determines placement rules.
-enum ModuleCategory: String {
-    /// Occupies the notch position on one display. At most one per display.
-    case notch
-    /// Draws alongside anything else, potentially on several displays.
-    case effect
-}
-
 /// Base class for every module.
+///
+/// A plain `Module` owns whatever windows it draws. A `NotchModule` is a
+/// widget in a display's notch and owns none.
 @MainActor
 class Module: ObservableObject, Identifiable {
     let id: String
     let name: String
     let icon: String
-    let category: ModuleCategory
 
-    /// Whether the user has switched this module on. Persisted automatically.
-    @Published private(set) var isEnabled: Bool = false
+    /// Keys of the displays this module is switched on for. Persisted.
+    @Published private(set) var enabledDisplays: Set<String>
 
-    init(id: String, name: String, icon: String, category: ModuleCategory) {
+    init(id: String, name: String, icon: String) {
         self.id = id
         self.name = name
         self.icon = icon
-        self.category = category
-        if UserDefaults.standard.object(forKey: Self.enabledKey(for: id)) != nil {
-            _isEnabled = Published(
-                initialValue: UserDefaults.standard.bool(forKey: Self.enabledKey(for: id))
-            )
-        }
+        enabledDisplays = Set(UserDefaults.standard.stringArray(forKey: Self.displaysKey(for: id)) ?? [])
     }
 
-    static func enabledKey(for id: String) -> String { "notcher.module.\(id).enabled" }
+    /// Where a module's set of enabled displays is stored.
+    nonisolated static func displaysKey(for id: String) -> String { "notcher.module.\(id).displays" }
 
-    /// Change the enabled flag and persist it.
-    ///
-    /// `notify: false` is used by the registry when it is already inside a
-    /// reconcile pass, so resolving a display conflict cannot recurse.
-    func setEnabled(_ value: Bool, notify: Bool = true) {
-        guard isEnabled != value else { return }
-        isEnabled = value
-        UserDefaults.standard.set(value, forKey: Self.enabledKey(for: id))
-        if notify { setNeedsReconcile() }
+    /// True when the module is on for at least one display.
+    var isEnabled: Bool { !enabledDisplays.isEmpty }
+
+    func isEnabled(on display: String) -> Bool { enabledDisplays.contains(display) }
+
+    /// Switch the module on or off for one display, and persist it.
+    func setEnabled(_ value: Bool, on display: String) {
+        guard isEnabled(on: display) != value else { return }
+        if value {
+            enabledDisplays.insert(display)
+        } else {
+            enabledDisplays.remove(display)
+        }
+        UserDefaults.standard.set(enabledDisplays.sorted(), forKey: Self.displaysKey(for: id))
+        setNeedsReconcile()
     }
 
     // MARK: Overridable
@@ -88,17 +94,17 @@ class Module: ObservableObject, Identifiable {
     /// Release every window and observer unconditionally.
     func teardown() {}
 
-    /// The module's settings page, shown in the menu.
+    /// The module's settings page for one display, shown in the menu.
     ///
-    /// There is deliberately only one settings UI. An earlier version had a
-    /// compact one in the menu and a fuller one in a separate window; keeping
-    /// two hand-written UIs for the same values meant they drifted apart.
-    var detailView: AnyView { AnyView(EmptyView()) }
+    /// This is deliberately the only settings UI a module has: two
+    /// hand-written ones for the same values drift apart.
+    func detailView(for display: String) -> AnyView { AnyView(EmptyView()) }
 
-    /// One-line summary shown under the module's name in the menu, so the
-    /// common questions — is it on, which screen is it on — are answered
-    /// without opening anything.
-    var status: ModuleStatus { isEnabled ? ModuleStatus("On") : .off }
+    /// One-line summary for one display, shown under the module's name in the
+    /// menu, so "is it on, what is it showing" is answered without opening it.
+    func status(for display: String) -> ModuleStatus {
+        isEnabled(on: display) ? ModuleStatus("On") : .off
+    }
 
     /// Notify the registry that something changed which may affect windows.
     func setNeedsReconcile() {
@@ -108,7 +114,7 @@ class Module: ObservableObject, Identifiable {
 
 // MARK: - Notch modules
 
-/// Geometry of a notch window. `Equatable` so `reconcile` can tell a real
+/// Geometry of a notch window. `Equatable` so a reconcile pass can tell a real
 /// change from a no-op and leave the window untouched in the latter case.
 struct NotchMetrics: Equatable {
     var width: CGFloat
@@ -117,167 +123,65 @@ struct NotchMetrics: Equatable {
     var bottomCornerRadius: CGFloat
 }
 
-/// Base class for modules that draw a notch hanging from the top of a display.
+/// Base class for widgets shown in a notch.
 ///
-/// Owns exactly one window and guarantees it is closed before the reference is
-/// dropped. The previous version replaced the controller reference on every wake
-/// without closing the old window, leaking an `NSWindow` per sleep cycle.
+/// A widget says how much room it needs on a display at a given notch size, and
+/// what to draw there. It never touches a window: the `NotchHostManager` owns
+/// one window per display and lays out the widgets enabled on it. The same
+/// widget can be on several displays at once, each with its own settings.
 @MainActor
 class NotchModule: Module {
-    /// The display the user assigned this module to.
-    @Published var assignedDisplayID: CGDirectDisplayID {
-        didSet {
-            guard oldValue != assignedDisplayID else { return }
-            UserDefaults.standard.set(Int(assignedDisplayID), forKey: displayIDKey)
-            setNeedsReconcile()
-        }
-    }
-
-    private var window: NotchWindowController?
-    private var placedDisplayID: CGDirectDisplayID?
-    private var placedMetrics: NotchMetrics?
-    private var placedFrame: CGRect?
-
-    /// Whether this module has successfully shown a window since launch.
-    /// Gates the one-time startup fallback below.
-    private var hasPlacedSinceLaunch = false
-
-    let displayIDKey: String
-
-    init(id: String, name: String, icon: String, displayIDKey: String) {
-        self.displayIDKey = displayIDKey
-        if let saved = UserDefaults.standard.object(forKey: displayIDKey) as? Int {
-            _assignedDisplayID = Published(initialValue: CGDirectDisplayID(saved))
-        } else {
-            _assignedDisplayID = Published(initialValue: CGMainDisplayID())
-        }
-        super.init(id: id, name: name, icon: icon, category: .notch)
-    }
+    /// Whether the widget is on screen on any display right now.
+    private(set) var isVisible = false
 
     // MARK: Subclass hooks
 
-    /// Current geometry, derived from the module's settings.
-    func currentMetrics() -> NotchMetrics {
-        NotchMetrics(width: 220, height: 40, earSize: 12, bottomCornerRadius: 16)
+    /// Width the widget's content needs on `display` at `size`, excluding the
+    /// notch's own edge insets and dividers. The host frames the widget to
+    /// exactly this width and sizes the window from the same number, so the
+    /// two cannot disagree.
+    func contentWidth(_ size: NotchSize, on display: String) -> CGFloat { size.columnWidth }
+
+    /// Height of the widget's content. The notch fits the tallest widget on
+    /// the display and adds its own padding.
+    func contentHeight(_ size: NotchSize, on display: String) -> CGFloat {
+        size.statBlockHeight(bar: false, footer: false)
     }
 
-    /// Build the SwiftUI content. Called once per window, not on every update —
-    /// rebuilding the hosting controller on each change is itself a flicker source.
-    func makeContentView() -> AnyView { AnyView(EmptyView()) }
+    /// Where the widget sits in its slot when a neighbour is taller. Widgets
+    /// built from stat columns pin to the top so their rows line up with the
+    /// neighbour's; anything else centres.
+    var slotAlignment: Alignment { .leading }
 
-    /// Called when the module becomes visible (window created).
+    /// A control inside the widget was clicked: `control` is the part of the
+    /// `notchControl` id after "<widget id>/".
+    func performNotchControl(_ control: String, on display: String) {}
+
+    /// The widget's SwiftUI content for one display's notch.
+    func makeContentView(on display: String) -> AnyView { AnyView(EmptyView()) }
+
+    /// Called when the widget first appears in any notch — start polling here.
     func moduleDidBecomeVisible() {}
 
-    /// Called when the module's window goes away.
+    /// Called when the widget has left every notch — stop polling here.
     func moduleDidBecomeHidden() {}
 
-    // MARK: Reconcile
+    // MARK: Driven by NotchHostManager
 
-    override func reconcile(_ topology: DisplayTopology, suspended: Bool) {
-        guard isEnabled, !suspended, !topology.isEmpty else {
-            closeWindow()
-            return
-        }
-
-        // macOS reassigns CGDirectDisplayIDs between sessions, so a stored ID
-        // can be stale on first launch (or after migrating from another app).
-        // Adopt the primary display once, at startup only, so the module is
-        // never invisible for a reason the user cannot see.
-        //
-        // After the module has appeared once, a missing display means the
-        // monitor was genuinely unplugged — hide rather than relocating, so an
-        // unplug does not make the notch reappear on a screen the user never
-        // chose. That relocation was a long-standing annoyance in the old app.
-        if !topology.contains(assignedDisplayID) {
-            guard !hasPlacedSinceLaunch, let fallback = topology.primary else {
-                closeWindow()
-                return
-            }
-            Log.shared.log(
-                .warn,
-                "\(name): saved display \(assignedDisplayID) not present — using \(fallback.name)#\(fallback.id)"
-            )
-            assignedDisplayID = fallback.id
-        }
-
-        guard let target = topology.display(id: assignedDisplayID) else {
-            closeWindow()
-            return
-        }
-
-        let metrics = currentMetrics()
-
-        // Already correct — nothing to do. This early return is what keeps the
-        // notch perfectly still through unrelated display events.
-        if window != nil,
-           placedDisplayID == assignedDisplayID,
-           placedMetrics == metrics,
-           placedFrame == target.frame {
-            return
-        }
-
-        if window == nil {
-            let controller = NotchWindowController(content: makeContentView(), metrics: metrics)
-            window = controller
-            controller.present()
+    func setVisible(_ visible: Bool) {
+        guard isVisible != visible else { return }
+        isVisible = visible
+        if visible {
             moduleDidBecomeVisible()
-            Log.shared.log(.info, "\(name): window created on \(target.name)#\(target.id)")
-        } else if placedDisplayID != assignedDisplayID {
-            Log.shared.log(.info, "\(name): moved to \(target.name)#\(target.id)")
+        } else {
+            moduleDidBecomeHidden()
         }
-
-        // Resize and reposition in place. No teardown, no rebuild.
-        window?.apply(metrics: metrics, on: target)
-
-        placedDisplayID = assignedDisplayID
-        placedMetrics = metrics
-        placedFrame = target.frame
-        hasPlacedSinceLaunch = true
     }
 
-    override func teardown() {
-        closeWindow()
-    }
-
-    private func closeWindow() {
-        guard window != nil else { return }
-        window?.dismiss()
-        window = nil
-        placedDisplayID = nil
-        placedMetrics = nil
-        placedFrame = nil
-        moduleDidBecomeHidden()
-        Log.shared.log(.info, "\(name): window closed")
-    }
-
-    /// Name of the assigned display, or nil when it is not currently attached.
-    var assignedDisplayName: String? {
-        DisplayCoordinator.shared.topology.display(id: assignedDisplayID)?.name
-    }
-
-    /// Shared status text for notch modules: off, disconnected, or
-    /// "<display> · <detail>". `detail` is the module-specific part.
-    func notchStatus(detail: String?) -> ModuleStatus {
-        guard isEnabled else { return .off }
-        guard let name = assignedDisplayName else {
-            return ModuleStatus("Display disconnected", tone: .warning)
-        }
-        guard let detail, !detail.isEmpty else { return ModuleStatus(name) }
-        return ModuleStatus("\(name) · \(detail)")
-    }
-
-    /// Displays offered in the module's picker, plus the assigned one if absent
-    /// (so a disconnected monitor stays selected rather than silently changing).
-    func selectableDisplays(_ topology: DisplayTopology) -> [DisplaySnapshot] {
-        var list = topology.displays
-        if !topology.contains(assignedDisplayID) {
-            list.append(DisplaySnapshot(
-                id: assignedDisplayID,
-                name: "Disconnected display",
-                frame: .zero,
-                visibleFrame: .zero
-            ))
-        }
-        return list
+    /// Shared status text for notch widgets: "Off", or the widget's own detail.
+    func notchStatus(on display: String, detail: String?) -> ModuleStatus {
+        guard isEnabled(on: display) else { return .off }
+        guard let detail, !detail.isEmpty else { return ModuleStatus("On") }
+        return ModuleStatus(detail)
     }
 }

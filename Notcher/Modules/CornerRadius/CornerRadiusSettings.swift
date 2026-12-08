@@ -2,10 +2,7 @@
 //  CornerRadiusSettings.swift
 //  Notcher
 //
-//  Settings for the CornerRadius module.
-//
-//  Keys are unprefixed and match the previous app's, so migrated values load
-//  straight through.
+//  Corner rounding settings for one display.
 //
 
 import SwiftUI
@@ -40,20 +37,7 @@ enum RadiusSize: String, CaseIterable {
     }
 }
 
-enum ScreenCorner: String, CaseIterable, Identifiable {
-    case topLeft, topRight, bottomLeft, bottomRight
-
-    var id: String { rawValue }
-
-    var shortLabel: String {
-        switch self {
-        case .topLeft:     return "TL"
-        case .topRight:    return "TR"
-        case .bottomLeft:  return "BL"
-        case .bottomRight: return "BR"
-        }
-    }
-
+extension ScreenCorner {
     var displayName: String {
         switch self {
         case .topLeft:     return "Top Left"
@@ -63,7 +47,9 @@ enum ScreenCorner: String, CaseIterable, Identifiable {
         }
     }
 
-    var defaultsKey: String {
+    /// Where this corner's switch was stored when corners were one global
+    /// setting. Read as the starting value for a display never configured.
+    var legacyDefaultsKey: String {
         switch self {
         case .topLeft:     return "CornerRadiusTopLeftEnabled"
         case .topRight:    return "CornerRadiusTopRightEnabled"
@@ -73,38 +59,29 @@ enum ScreenCorner: String, CaseIterable, Identifiable {
     }
 }
 
+/// Corner rounding for one display.
+///
+/// A display that has never been configured starts from the values the app
+/// used when these were a single global setting, so an upgrade changes nothing.
 @MainActor
 final class CornerRadiusSettings: ObservableObject {
-    static let shared = CornerRadiusSettings()
+    static let scope = "cornerradius"
 
-    private static let sizePresetKey = "CornerRadiusSizePreset"
-    private static let customSizeKey = "CornerRadiusCustomSize"
-    private static let disabledDisplaysKey = "CornerRadiusDisabledDisplays"
-    private static let systemDefaultAppliedKey = "notcher.cornerRadius.systemDefaultApplied"
+    private static let legacySizePresetKey = "CornerRadiusSizePreset"
+    private static let legacyCustomSizeKey = "CornerRadiusCustomSize"
+
+    private let defaults: DisplayDefaults
 
     @Published var sizePreset: RadiusSize {
-        didSet { UserDefaults.standard.set(sizePreset.rawValue, forKey: Self.sizePresetKey) }
+        didSet { defaults.set(sizePreset.rawValue, "sizePreset") }
     }
 
     @Published var customSize: CGFloat {
-        didSet { UserDefaults.standard.set(Double(customSize), forKey: Self.customSizeKey) }
+        didSet { defaults.set(Int(customSize), "customSize") }
     }
 
     @Published var enabledCorners: Set<ScreenCorner> {
-        didSet {
-            for corner in ScreenCorner.allCases {
-                UserDefaults.standard.set(enabledCorners.contains(corner), forKey: corner.defaultsKey)
-            }
-        }
-    }
-
-    @Published var disabledDisplays: Set<CGDirectDisplayID> {
-        didSet {
-            UserDefaults.standard.set(
-                disabledDisplays.map { Int($0) },
-                forKey: Self.disabledDisplaysKey
-            )
-        }
+        didSet { defaults.set(enabledCorners.map(\.rawValue).sorted(), "corners") }
     }
 
     /// Radius actually in effect.
@@ -112,45 +89,23 @@ final class CornerRadiusSettings: ObservableObject {
         sizePreset == .custom ? customSize : sizePreset.pixelValue
     }
 
-    private init() {
-        let defaults = UserDefaults.standard
+    init(display: String) {
+        defaults = DisplayDefaults(display: display, scope: Self.scope)
+        let legacy = UserDefaults.standard
 
-        sizePreset = RadiusSize(rawValue: defaults.string(forKey: Self.sizePresetKey) ?? "") ?? .system
+        let preset = defaults.string("sizePreset") ?? legacy.string(forKey: Self.legacySizePresetKey) ?? ""
+        sizePreset = RadiusSize(rawValue: preset) ?? .system
 
-        // One-time move to the system-matched radius for installs that predate
-        // it, including settings carried over from Notcher. Applied once, so a
-        // later deliberate choice of another size is not overridden.
-        if !defaults.bool(forKey: Self.systemDefaultAppliedKey) {
-            sizePreset = .system
-            defaults.set(RadiusSize.system.rawValue, forKey: Self.sizePresetKey)
-            defaults.set(true, forKey: Self.systemDefaultAppliedKey)
-        }
+        let legacyCustom = legacy.double(forKey: Self.legacyCustomSizeKey)
+        customSize = CGFloat(defaults.integer("customSize") ?? (legacyCustom > 0 ? Int(legacyCustom) : 20))
 
-        let saved = defaults.double(forKey: Self.customSizeKey)
-        customSize = saved > 0 ? CGFloat(saved) : 20
-
-        // Corners default to on when never configured.
-        var corners = Set<ScreenCorner>()
-        for corner in ScreenCorner.allCases {
-            if defaults.object(forKey: corner.defaultsKey) as? Bool ?? true {
-                corners.insert(corner)
-            }
-        }
-        enabledCorners = corners
-
-        let ids = defaults.array(forKey: Self.disabledDisplaysKey) as? [Int] ?? []
-        disabledDisplays = Set(ids.map { CGDirectDisplayID($0) })
-    }
-
-    func isDisplayEnabled(_ id: CGDirectDisplayID) -> Bool {
-        !disabledDisplays.contains(id)
-    }
-
-    func setDisplay(_ id: CGDirectDisplayID, enabled: Bool) {
-        if enabled {
-            disabledDisplays.remove(id)
+        if let saved = defaults.strings("corners") {
+            enabledCorners = Set(saved.compactMap(ScreenCorner.init(rawValue:)))
         } else {
-            disabledDisplays.insert(id)
+            // Corners default to on when never configured.
+            enabledCorners = Set(ScreenCorner.allCases.filter {
+                legacy.object(forKey: $0.legacyDefaultsKey) as? Bool ?? true
+            })
         }
     }
 

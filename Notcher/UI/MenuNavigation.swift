@@ -26,7 +26,26 @@ final class MenuNavigation: ObservableObject {
 
     @Published private(set) var page: MenuPage = .root
 
+    /// Key of the display the menu was opened on. Everything in the menu reads
+    /// and writes that display's settings.
+    @Published private(set) var display: String = ""
+
+    /// Opens the menu. Set by the app delegate, which owns the popover.
+    var presenter: (() -> Void)?
+
     private init() {}
+
+    /// Open the menu at `destination`, from somewhere outside it.
+    func present(_ destination: MenuPage) {
+        page = destination
+        presenter?()
+    }
+
+    /// Point the menu at a display. Called each time it opens.
+    func setDisplay(_ key: String) {
+        guard display != key else { return }
+        display = key
+    }
 
     /// Slide forward to a page.
     func push(_ destination: MenuPage) {

@@ -10,107 +10,88 @@ import Combine
 
 @MainActor
 final class MusicNotchModule: NotchModule {
-    let settings = MusicNotchSettings()
-    private let manager = NowPlayingManager()
+    private let nowPlaying = NowPlaying.shared
+    /// Held while the widget is on screen somewhere.
+    private var subscription: UUID?
+    private var settingsByDisplay: [String: MusicNotchSettings] = [:]
     private var cancellables = Set<AnyCancellable>()
 
     init() {
-        super.init(
-            id: "musicnotch",
-            name: "Music",
-            icon: "music.note",
-            displayIDKey: "notcher.musicnotch.displayID"
-        )
-
-        settings.objectWillChange
-            .sink { [weak self] _ in
-                Task { @MainActor in self?.setNeedsReconcile() }
-            }
-            .store(in: &cancellables)
+        super.init(id: "musicnotch", name: "Music", icon: "music.note")
 
         // Keep the menu's status line in step with the current track.
-        manager.objectWillChange
+        nowPlaying.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
     }
 
-    override func currentMetrics() -> NotchMetrics {
-        let preset = settings.sizePreset
-        return NotchMetrics(
-            width: preset.notchWidth,
-            height: preset.notchHeight,
-            earSize: preset.earSize,
-            // Matches the OS window radius regardless of notch size.
-            bottomCornerRadius: SystemAppearance.windowCornerRadius
-        )
+    /// This display's settings, created on first use.
+    func settings(for display: String) -> MusicNotchSettings {
+        if let existing = settingsByDisplay[display] { return existing }
+        let settings = MusicNotchSettings(display: display)
+        settingsByDisplay[display] = settings
+        return settings
     }
 
-    override func makeContentView() -> AnyView {
-        AnyView(MusicNotchView(manager: manager, settings: settings))
+    override func contentWidth(_ size: NotchSize, on display: String) -> CGFloat {
+        MusicNotchView.contentWidth(size)
     }
 
-    /// Only listen to Music.app while the notch is visible.
+    /// As tall as the artwork; the notch never goes below its own minimum.
+    override func contentHeight(_ size: NotchSize, on display: String) -> CGFloat {
+        size.artworkSize
+    }
+
+    override func makeContentView(on display: String) -> AnyView {
+        AnyView(MusicNotchView(
+            nowPlaying: nowPlaying,
+            settings: settings(for: display),
+            config: DisplayConfig.forDisplay(display)
+        ))
+    }
+
+    /// Only listen to Music.app while the widget is on screen somewhere.
     override func moduleDidBecomeVisible() {
-        manager.startObserving()
+        if subscription == nil { subscription = nowPlaying.subscribe() }
     }
 
     override func moduleDidBecomeHidden() {
-        manager.stopObserving()
+        if let subscription { nowPlaying.unsubscribe(subscription) }
+        subscription = nil
     }
 
     // MARK: Menu presentation
 
-    override var status: ModuleStatus {
-        guard isEnabled else { return .off }
-        guard let title = manager.title else {
-            return notchStatus(detail: "Not playing")
+    override func status(for display: String) -> ModuleStatus {
+        guard isEnabled(on: display) else { return .off }
+        guard let title = nowPlaying.title else {
+            return notchStatus(on: display, detail: "Not playing")
         }
-        let detail = manager.artist.map { "\(title) — \($0)" } ?? title
-        return notchStatus(detail: detail)
+        return notchStatus(on: display, detail: nowPlaying.artist.map { "\(title) — \($0)" } ?? title)
     }
 
-    override var detailView: AnyView {
-        AnyView(MusicDetail(module: self))
+    override func detailView(for display: String) -> AnyView {
+        AnyView(MusicDetail(module: self, display: display))
     }
-
-    var nowPlaying: NowPlayingManager { manager }
 }
 
 // MARK: - Settings page
 
 private struct MusicDetail: View {
     @ObservedObject var module: MusicNotchModule
-    @ObservedObject private var coordinator = DisplayCoordinator.shared
+    let display: String
     @ObservedObject private var settings: MusicNotchSettings
 
-    init(module: MusicNotchModule) {
+    init(module: MusicNotchModule, display: String) {
         self.module = module
-        self.settings = module.settings
+        self.display = display
+        self.settings = module.settings(for: display)
     }
 
     var body: some View {
-        MenuSection("Placement") {
-            MenuRow("Display") {
-                Picker("", selection: Binding(
-                    get: { module.assignedDisplayID },
-                    set: { module.assignedDisplayID = $0 }
-                )) {
-                    ForEach(module.selectableDisplays(coordinator.topology)) { display in
-                        Text(display.name).tag(display.id)
-                    }
-                }
-                .pickerStyle(.menu)
-            }
+        NotchPlacementSection(module: module, display: display)
 
-            MenuRow("Size") {
-                Picker("", selection: $settings.sizePreset) {
-                    ForEach(MusicSizePreset.allCases, id: \.self) {
-                        Text($0.displayName).tag($0)
-                    }
-                }
-                .pickerStyle(.menu)
-            }
-
+        MenuSection("Appearance") {
             MenuRow("Text alignment") {
                 Picker("", selection: $settings.textAlignment) {
                     ForEach(NotchTextAlignment.allCases, id: \.self) {

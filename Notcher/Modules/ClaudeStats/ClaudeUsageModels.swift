@@ -43,9 +43,9 @@ struct UsageLimit: Identifiable, Sendable, Equatable {
 
         var color: Color {
             switch self {
-            case .normal:   return .claudeTeal
-            case .warning:  return .claudeAmber
-            case .critical: return .claudeAlert
+            case .normal:   return .notchTeal
+            case .warning:  return .notchAmber
+            case .critical: return .notchAlert
             }
         }
     }
@@ -60,11 +60,14 @@ struct UsageLimit: Identifiable, Sendable, Equatable {
     /// True when this is the cap currently constraining the account.
     let isActive: Bool
 
-    /// Countdown to reset, e.g. "2d 4h left".
-    var timeRemainingText: String? {
-        guard let resetsAt, resetsAt > Date() else { return nil }
+    // The texts and the pacing below depend on the time, so whatever draws
+    // them has to redraw as it passes (see `ClaudeStatsView`).
 
-        let minutes = Int(resetsAt.timeIntervalSinceNow / 60)
+    /// Countdown to reset, e.g. "2d 4h left".
+    func timeRemainingText(now: Date = Date()) -> String? {
+        guard let resetsAt, resetsAt > now else { return nil }
+
+        let minutes = Int(resetsAt.timeIntervalSince(now) / 60)
         let hours = minutes / 60
         let days = hours / 24
 
@@ -79,6 +82,26 @@ struct UsageLimit: Identifiable, Sendable, Equatable {
         return "\(max(minutes, 0))m left"
     }
 
+    /// When the limit resets, as a clock time: "at 3:40 PM" today, otherwise
+    /// "Thu at 9 AM".
+    func resetClockText(now: Date = Date(), calendar: Calendar = .current) -> String? {
+        guard let exact = resetsAt, exact > now else { return nil }
+        // To the nearest minute: the API's time wobbles by a second or so, and
+        // a reset at midnight should not read as 11:59 PM on some refreshes.
+        let resetsAt = Date(timeIntervalSinceReferenceDate: (exact.timeIntervalSinceReferenceDate / 60).rounded() * 60)
+
+        var style = Date.FormatStyle(calendar: calendar, timeZone: calendar.timeZone)
+        if let locale = calendar.locale { style.locale = locale }
+
+        if calendar.isDate(resetsAt, inSameDayAs: now) {
+            return "at " + resetsAt.formatted(style.hour().minute())
+        }
+        // Minutes only when the reset is not on the hour.
+        let onTheHour = calendar.component(.minute, from: resetsAt) == 0
+        let time = resetsAt.formatted(onTheHour ? style.hour() : style.hour().minute())
+        return "\(resetsAt.formatted(style.weekday(.abbreviated))) at \(time)"
+    }
+
     /// Full length of this window, used for pacing.
     private var windowMinutes: Double? {
         switch kind {
@@ -90,10 +113,10 @@ struct UsageLimit: Identifiable, Sendable, Equatable {
     }
 
     /// How the current burn rate compares with spending the window evenly.
-    var pacing: PacingState? {
-        guard let windowMinutes, let resetsAt, resetsAt > Date() else { return nil }
+    func pacing(now: Date = Date()) -> PacingState? {
+        guard let windowMinutes, let resetsAt, resetsAt > now else { return nil }
 
-        let minutesRemaining = resetsAt.timeIntervalSinceNow / 60
+        let minutesRemaining = resetsAt.timeIntervalSince(now) / 60
         let minutesElapsed = windowMinutes - minutesRemaining
         guard minutesElapsed > 0 else { return .onTrack }
 
@@ -136,21 +159,10 @@ enum PacingState: Sendable {
     var color: Color {
         switch self {
         case .wayBehind: return .blue
-        case .behind:    return .claudeTeal
-        case .onTrack:   return .claudeTeal
-        case .ahead:     return .claudeAmber
-        case .wayAhead:  return .claudeAlert
-        }
-    }
-
-    /// Plain-language explanation, used in the settings page.
-    var explanation: String {
-        switch self {
-        case .wayBehind: return "Using far slower than the window allows"
-        case .behind:    return "Using slower than the window allows"
-        case .onTrack:   return "On track to use the window evenly"
-        case .ahead:     return "Using faster than the window allows"
-        case .wayAhead:  return "Using much faster than the window allows"
+        case .behind:    return .notchTeal
+        case .onTrack:   return .notchTeal
+        case .ahead:     return .notchAmber
+        case .wayAhead:  return .notchAlert
         }
     }
 }
@@ -170,7 +182,6 @@ struct CreditSpend: Sendable, Equatable {
     let userDisabled: Bool
 
     var hasSpend: Bool { usedMinor > 0 }
-    var hasLimit: Bool { limitMinor != nil }
 
     private func format(_ minor: Int) -> String {
         let value = Double(minor) / pow(10.0, Double(exponent))
@@ -212,10 +223,7 @@ struct DollarAllowance: Identifiable, Sendable, Equatable {
     var limitText: String { String(format: "$%.0f", limitDollars) }
 
     var resetText: String? {
-        guard let resetsAt else { return nil }
-        let f = DateFormatter()
-        f.dateFormat = "MMM d"
-        return "resets \(f.string(from: resetsAt))"
+        resetsAt.map { "resets \($0.formatted(.dateTime.month(.abbreviated).day()))" }
     }
 }
 
@@ -234,7 +242,6 @@ struct ClaudeUsageData: Sendable, Equatable {
     var productBreakdown: [ProductShare] = []
     /// Dollar allowances such as promotional credit grants.
     var allowances: [DollarAllowance] = []
-    var planDisplayName: String?
     var lastUpdated: Date?
 
     var session: UsageLimit? { limits.first { $0.kind == .session } }

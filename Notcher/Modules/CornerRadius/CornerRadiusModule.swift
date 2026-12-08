@@ -4,15 +4,16 @@
 //
 //  Rounds off the physical corners of each display with black overlays.
 //
-//  Unlike the notch modules this is an effect module: it draws on every enabled
-//  display at once. Reconciliation is a three-way diff — remove overlays for
-//  displays that went away or were switched off, add them for new ones, and
-//  resize the rest in place.
+//  Unlike the notch widgets this module owns its windows, and draws on every
+//  display it is switched on for, each with its own settings.
+//  Reconciliation is a three-way diff — remove overlays for displays that went
+//  away or were switched off, add them for new ones, and resize the rest in
+//  place.
 //
 //  Corner windows are keyed by display ID and looked up from the topology
-//  snapshot each pass. The previous version stored the `NSScreen` object itself,
-//  which macOS invalidates on reconfiguration, so overlays were positioned from
-//  stale frames after a resolution change.
+//  snapshot each pass. An `NSScreen` object is never kept: macOS invalidates
+//  those on reconfiguration, and its frame would be stale after a resolution
+//  change.
 //
 
 import SwiftUI
@@ -20,13 +21,19 @@ import Combine
 
 @MainActor
 final class CornerRadiusModule: Module {
-    private let settings = CornerRadiusSettings.shared
+    private var settingsByDisplay: [String: CornerRadiusSettings] = [:]
     private var overlays: [CGDirectDisplayID: CornerOverlayGroup] = [:]
     private var cancellables = Set<AnyCancellable>()
 
     init() {
-        super.init(id: "cornerradius", name: "Corner Radius", icon: "rectangle.roundedtop", category: .effect)
+        super.init(id: "cornerradius", name: "Corner Radius", icon: "rectangle.roundedtop")
+    }
 
+    /// This display's settings, created on first use.
+    func settings(for display: String) -> CornerRadiusSettings {
+        if let existing = settingsByDisplay[display] { return existing }
+        let settings = CornerRadiusSettings(display: display)
+        settingsByDisplay[display] = settings
         settings.objectWillChange
             .sink { [weak self] _ in
                 Task { @MainActor in
@@ -37,6 +44,7 @@ final class CornerRadiusModule: Module {
                 }
             }
             .store(in: &cancellables)
+        return settings
     }
 
     override func reconcile(_ topology: DisplayTopology, suspended: Bool) {
@@ -45,31 +53,22 @@ final class CornerRadiusModule: Module {
             return
         }
 
-        let size = settings.currentSize
-        let corners = settings.enabledCorners
-
         // Displays that should have overlays right now.
-        let wanted = Set(
-            topology.displays
-                .filter { settings.isDisplayEnabled($0.id) }
-                .map(\.id)
-        )
+        let wanted = topology.displays.filter { isEnabled(on: $0.key) }
+        let wantedIDs = Set(wanted.map(\.id))
 
         // Drop overlays for displays that disappeared or were switched off.
-        for id in Set(overlays.keys).subtracting(wanted) {
+        for id in Set(overlays.keys).subtracting(wantedIDs) {
             overlays[id]?.dismiss()
             overlays.removeValue(forKey: id)
         }
 
-        // Create or update the rest.
-        for display in topology.displays where wanted.contains(display.id) {
-            if let existing = overlays[display.id] {
-                existing.apply(frame: display.frame, size: size, corners: corners)
-            } else {
-                let group = CornerOverlayGroup()
-                group.apply(frame: display.frame, size: size, corners: corners)
-                overlays[display.id] = group
-            }
+        // Create or update the rest, each from its own display's settings.
+        for display in wanted {
+            let settings = settings(for: display.key)
+            let group = overlays[display.id] ?? CornerOverlayGroup()
+            group.apply(frame: display.frame, size: settings.currentSize, corners: settings.enabledCorners)
+            overlays[display.id] = group
         }
     }
 
@@ -83,25 +82,18 @@ final class CornerRadiusModule: Module {
         overlays.removeAll()
     }
 
-    override var status: ModuleStatus {
-        guard isEnabled else { return .off }
-
-        let active = overlays.count
-        guard active > 0 else {
-            return ModuleStatus("No displays enabled", tone: .warning)
-        }
-
-        let displays = active == 1 ? "1 display" : "\(active) displays"
+    override func status(for display: String) -> ModuleStatus {
+        guard isEnabled(on: display) else { return .off }
+        let settings = settings(for: display)
         let corners = settings.enabledCorners.count
-        let cornerText = corners == 4 ? "all corners" : "\(corners) corners"
-        return ModuleStatus("\(displays) · \(Int(settings.currentSize))px · \(cornerText)")
+        guard corners > 0 else { return ModuleStatus("No corners selected", tone: .warning) }
+        let cornerText = corners == 4 ? "all corners" : corners == 1 ? "1 corner" : "\(corners) corners"
+        return ModuleStatus("\(Int(settings.currentSize))px · \(cornerText)")
     }
 
-    override var detailView: AnyView {
-        AnyView(CornerRadiusDetail(module: self))
+    override func detailView(for display: String) -> AnyView {
+        AnyView(CornerRadiusDetail(settings: settings(for: display)))
     }
-
-    var moduleSettings: CornerRadiusSettings { settings }
 }
 
 // MARK: - Overlay windows
@@ -111,6 +103,8 @@ final class CornerRadiusModule: Module {
 private final class CornerOverlayGroup {
     private var windows: [ScreenCorner: NSWindow] = [:]
 
+    /// Does nothing for a corner already where it should be, so a reconcile
+    /// pass that changed nothing here redraws nothing here.
     func apply(frame: CGRect, size: CGFloat, corners: Set<ScreenCorner>) {
         for corner in ScreenCorner.allCases {
             guard corners.contains(corner) else {
@@ -135,6 +129,7 @@ private final class CornerOverlayGroup {
             }
 
             let frame = NSRect(origin: origin, size: NSSize(width: size, height: size))
+            guard window.frame != frame || !window.isVisible else { continue }
             window.setFrame(frame, display: true)
 
             // Only the wedge outside the curve is painted, so only that part
@@ -183,17 +178,21 @@ private final class CornerOverlayGroup {
     }
 }
 
+private struct CornerView: View {
+    let corner: ScreenCorner
+    let size: CGFloat
+
+    var body: some View {
+        CornerShape(corner: corner)
+            .fill(Color.black)
+            .frame(width: size, height: size)
+    }
+}
+
 // MARK: - Settings page
 
 private struct CornerRadiusDetail: View {
-    @ObservedObject var module: CornerRadiusModule
-    @ObservedObject private var coordinator = DisplayCoordinator.shared
-    @ObservedObject private var settings: CornerRadiusSettings
-
-    init(module: CornerRadiusModule) {
-        self.module = module
-        self.settings = module.moduleSettings
-    }
+    @ObservedObject var settings: CornerRadiusSettings
 
     var body: some View {
         MenuSection("Size") {
@@ -227,23 +226,7 @@ private struct CornerRadiusDetail: View {
                     )
                 )
             }
-        }
-
-        MenuSection("Displays") {
-            if coordinator.topology.displays.isEmpty {
-                MenuFootnote("No displays detected.")
-            } else {
-                ForEach(coordinator.topology.displays) { display in
-                    MenuToggle(
-                        label: display.name.isEmpty ? "Display \(display.id)" : display.name,
-                        isOn: Binding(
-                            get: { settings.isDisplayEnabled(display.id) },
-                            set: { settings.setDisplay(display.id, enabled: $0) }
-                        )
-                    )
-                }
-            }
-            MenuFootnote("Rounds the physical corners of each selected screen. The overlays never intercept clicks.")
+            MenuFootnote("Rounds the physical corners of this display. The overlays never intercept clicks.")
         }
     }
 }

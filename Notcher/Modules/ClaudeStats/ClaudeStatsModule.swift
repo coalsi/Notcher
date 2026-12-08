@@ -2,8 +2,8 @@
 //  ClaudeStatsModule.swift
 //  Notcher
 //
-//  Shows Claude usage in a notch. Two independent instances (slots) can run on
-//  different displays, each with its own settings.
+//  Shows Claude usage in a notch. One widget, which can be on any number of
+//  displays; each display keeps its own choice of what to show.
 //
 
 import SwiftUI
@@ -11,37 +11,14 @@ import Combine
 
 @MainActor
 final class ClaudeStatsModule: NotchModule {
-    let slot: ClaudeStatsSlot
-    let settings: ClaudeStatsSettings
-
     private let manager = ClaudeUsageManager.shared
+    private let shared = ClaudeSharedSettings.shared
+    private var settingsByDisplay: [String: ClaudeStatsSettings] = [:]
     private var subscriptionToken: UUID?
     private var cancellables = Set<AnyCancellable>()
 
-    init(slot: ClaudeStatsSlot) {
-        self.slot = slot
-        self.settings = ClaudeStatsSettings(slot: slot)
-
-        super.init(
-            id: slot.moduleID,
-            name: slot.displayName,
-            icon: "chart.bar.fill",
-            displayIDKey: slot.keyPrefix + "displayID"
-        )
-
-        // Any settings change routes through the registry's reconcile pass.
-        // Geometry changes resize the existing window; the rest only affect
-        // SwiftUI, which re-renders on its own.
-        settings.objectWillChange
-            .sink { [weak self] _ in
-                guard let self else { return }
-                // objectWillChange fires before the value lands, so read it next tick.
-                Task { @MainActor in
-                    self.syncPollingInterval()
-                    self.setNeedsReconcile()
-                }
-            }
-            .store(in: &cancellables)
+    init() {
+        super.init(id: "claude", name: "Claude", icon: "chart.bar.fill")
 
         // The menu shows live usage and sign-in state, so republish when the
         // shared manager changes.
@@ -53,43 +30,73 @@ final class ClaudeStatsModule: NotchModule {
                 Task { @MainActor in self?.setNeedsReconcile() }
             }
             .store(in: &cancellables)
+
+        shared.objectWillChange
+            .sink { [weak self] _ in
+                // objectWillChange fires before the value lands, so read it next tick.
+                Task { @MainActor in self?.syncPollingInterval() }
+            }
+            .store(in: &cancellables)
+    }
+
+    /// This display's settings, created on first use.
+    ///
+    /// Any change routes through the registry's reconcile pass: geometry
+    /// changes resize the existing window, the rest only affect SwiftUI.
+    func settings(for display: String) -> ClaudeStatsSettings {
+        if let existing = settingsByDisplay[display] { return existing }
+        let settings = ClaudeStatsSettings(display: display)
+        settingsByDisplay[display] = settings
+        settings.objectWillChange
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.setNeedsReconcile() }
+            }
+            .store(in: &cancellables)
+        return settings
     }
 
     // MARK: Geometry
 
-    override func currentMetrics() -> NotchMetrics {
-        let preset = settings.sizePreset
-        // Width follows the content: the notch grows to fit whatever limits are
-        // visible plus its edge insets, and never below the preset's minimum.
-        // Both this and the view derive it from ClaudeStatsLayout, so the window
-        // can never end up narrower than what is drawn inside it.
-        let layout = ClaudeStatsLayout(usage: manager.usageData, settings: settings)
-        let width = manager.isAuthenticated
-            ? max(preset.minimumWidth, layout.requiredWidth)
-            : preset.minimumWidth
-
-        return NotchMetrics(
-            width: width,
-            // The bar adds a row, so the notch needs the taller variant for it.
-            height: settings.showBars ? preset.notchHeightWithBars : preset.notchHeight,
-            earSize: preset.earSize,
-            // Matches the OS window radius regardless of notch size, so the
-            // notch and the windows beside it share one corner.
-            bottomCornerRadius: SystemAppearance.windowCornerRadius
+    // Both this and the view derive their size from ClaudeStatsLayout, so the
+    // room the notch reserves always matches what the widget draws.
+    private func layout(for display: String, size: NotchSize) -> ClaudeStatsLayout {
+        ClaudeStatsLayout(
+            usage: manager.usageData,
+            settings: settings(for: display),
+            size: size,
+            showTitle: DisplayConfig.forDisplay(display).showTitles
         )
     }
 
-    override func makeContentView() -> AnyView {
-        AnyView(ClaudeStatsView(manager: manager, settings: settings))
+    override func contentWidth(_ size: NotchSize, on display: String) -> CGFloat {
+        let layout = layout(for: display, size: size)
+        guard manager.isAuthenticated else {
+            return ClaudeStatsLayout.placeholderWidth(size) + (layout.showTitle ? size.sideTitleAllowance : 0)
+        }
+        return layout.contentWidth
+    }
+
+    override func contentHeight(_ size: NotchSize, on display: String) -> CGFloat {
+        layout(for: display, size: size).contentHeight
+    }
+
+    override var slotAlignment: Alignment { .topLeading }
+
+    override func makeContentView(on display: String) -> AnyView {
+        AnyView(ClaudeStatsView(
+            manager: manager,
+            settings: settings(for: display),
+            config: DisplayConfig.forDisplay(display)
+        ))
     }
 
     // MARK: Polling lifecycle
 
-    /// Subscribe only while the notch is actually on screen, so a hidden module
-    /// costs nothing.
+    /// Subscribe only while the widget is on screen somewhere, so a hidden
+    /// widget costs nothing.
     override func moduleDidBecomeVisible() {
         guard subscriptionToken == nil else { return }
-        subscriptionToken = manager.subscribe(interval: settings.refreshInterval.seconds)
+        subscriptionToken = manager.subscribe(interval: shared.refreshInterval.seconds)
     }
 
     override func moduleDidBecomeHidden() {
@@ -100,26 +107,26 @@ final class ClaudeStatsModule: NotchModule {
 
     private func syncPollingInterval() {
         guard let token = subscriptionToken else { return }
-        manager.update(token: token, interval: settings.refreshInterval.seconds)
+        manager.update(token: token, interval: shared.refreshInterval.seconds)
     }
 
     // MARK: Menu presentation
 
-    override var status: ModuleStatus {
-        guard isEnabled else { return .off }
+    override func status(for display: String) -> ModuleStatus {
+        guard isEnabled(on: display) else { return .off }
         guard manager.isAuthenticated else {
-            return notchStatus(detail: "Not signed in")
+            return ModuleStatus("Not signed in", tone: .warning)
         }
         // Lead with whichever cap is actually binding, since that is the one
         // worth knowing about at a glance.
         guard let limit = manager.usageData.bindingLimit else {
-            return notchStatus(detail: "No usage data")
+            return notchStatus(on: display, detail: "No usage data")
         }
-        return notchStatus(detail: "\(limit.label.lowercased()) \(Int(limit.percent.rounded()))%")
+        return notchStatus(on: display, detail: "\(limit.label) \(Int(limit.percent.rounded()))%")
     }
 
-    override var detailView: AnyView {
-        AnyView(ClaudeStatsDetail(module: self))
+    override func detailView(for display: String) -> AnyView {
+        AnyView(ClaudeStatsDetail(module: self, display: display))
     }
 
     var usageManager: ClaudeUsageManager { manager }
@@ -129,14 +136,16 @@ final class ClaudeStatsModule: NotchModule {
 
 private struct ClaudeStatsDetail: View {
     @ObservedObject var module: ClaudeStatsModule
-    @ObservedObject private var coordinator = DisplayCoordinator.shared
+    let display: String
     @ObservedObject private var settings: ClaudeStatsSettings
+    @ObservedObject private var shared = ClaudeSharedSettings.shared
     @ObservedObject private var manager: ClaudeUsageManager
     @ObservedObject private var history = SpendHistory.shared
 
-    init(module: ClaudeStatsModule) {
+    init(module: ClaudeStatsModule, display: String) {
         self.module = module
-        self.settings = module.settings
+        self.display = display
+        self.settings = module.settings(for: display)
         self.manager = module.usageManager
     }
 
@@ -149,30 +158,9 @@ private struct ClaudeStatsDetail: View {
     }
 
     var body: some View {
-        MenuSection("Placement") {
-            MenuRow("Display") {
-                Picker("", selection: Binding(
-                    get: { module.assignedDisplayID },
-                    set: { module.assignedDisplayID = $0 }
-                )) {
-                    ForEach(module.selectableDisplays(coordinator.topology)) { display in
-                        Text(display.name).tag(display.id)
-                    }
-                }
-                .pickerStyle(.menu)
-            }
+        NotchPlacementSection(module: module, display: display)
 
-            MenuRow("Size") {
-                Picker("", selection: $settings.sizePreset) {
-                    ForEach(ClaudeStatsSizePreset.allCases, id: \.self) {
-                        Text($0.displayName).tag($0)
-                    }
-                }
-                .pickerStyle(.menu)
-            }
-        }
-
-        MenuSection("Shown in the notch") {
+        MenuSection("Shown on this display") {
             MenuToggle(label: "Session (5-hour)", isOn: $settings.showSession)
             MenuToggle(label: "Weekly (7-day)", isOn: $settings.showWeekly)
             MenuToggle(
@@ -183,7 +171,12 @@ private struct ClaudeStatsDetail: View {
             MenuToggle(
                 label: "Usage bars",
                 isOn: $settings.showBars,
-                help: "A fill bar under each percentage, tinted by Claude's own severity."
+                help: "A fill bar under each percentage, tinted by Claude’s own severity."
+            )
+            MenuToggle(
+                label: "Reset time",
+                isOn: $settings.showResetTime,
+                help: "The clock time each limit resets at, as a last line under the countdown."
             )
 
             MenuRow("Pacing") {
@@ -215,7 +208,7 @@ private struct ClaudeStatsDetail: View {
                         Spacer(minLength: 4)
                         Text("\(Int(limit.percent.rounded()))%")
                             .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                        if let time = limit.timeRemainingText {
+                        if let time = limit.timeRemainingText() {
                             Text(time)
                                 .font(.system(size: 10))
                                 .foregroundStyle(.tertiary)
@@ -245,7 +238,7 @@ private struct ClaudeStatsDetail: View {
 
         MenuSection("Data") {
             MenuRow("Refresh every") {
-                Picker("", selection: $settings.refreshInterval) {
+                Picker("", selection: $shared.refreshInterval) {
                     ForEach(RefreshInterval.allCases, id: \.self) {
                         Text($0.displayName).tag($0)
                     }
@@ -342,6 +335,9 @@ private struct ClaudeStatsDetail: View {
                         .font(.system(size: 12))
                         .foregroundStyle(.green)
                 }
+                if manager.credentialUnsaved {
+                    MenuFootnote("The key could not be saved to your Keychain, so Notcher will ask for it again after it restarts. The log has the reason.")
+                }
                 MenuActionRow(
                     label: "Sign out",
                     icon: "rectangle.portrait.and.arrow.right",
@@ -357,7 +353,7 @@ private struct ClaudeStatsDetail: View {
                     ClaudeSignInWindow.shared.show(manager: manager)
                 }
             }
-            MenuFootnote("Both Claude notches share one account and one connection.")
+            MenuFootnote("One account and one connection, shared by every display.")
         }
     }
 }

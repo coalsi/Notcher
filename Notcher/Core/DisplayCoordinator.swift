@@ -5,10 +5,8 @@
 //  The single owner of display-configuration and sleep/wake notifications.
 //
 //  Nothing else in the app observes `didChangeScreenParametersNotification`,
-//  `willSleepNotification`, or `didWakeNotification`. In the previous version
-//  three separate layers each observed these independently and reacted by
-//  destroying and rebuilding windows, so one unplug event produced several
-//  overlapping teardown/rebuild cycles that raced one another. Funnelling every
+//  `willSleepNotification`, or `didWakeNotification`. Several observers each
+//  rebuilding windows on one unplug would race one another; funnelling every
 //  event through here gives the app exactly one ordered, debounced response.
 //
 
@@ -23,7 +21,8 @@ final class DisplayCoordinator: ObservableObject {
     @Published private(set) var topology: DisplayTopology = .empty
 
     /// True between `willSleep` and the end of the post-wake settle period.
-    /// Modules keep their windows torn down while this is set.
+    /// The notch and the corners are taken down while this is set; the dock
+    /// stays as it is.
     @Published private(set) var isSuspended = false
 
     /// How long to wait after wake before trusting the display list. Displays
@@ -106,7 +105,10 @@ final class DisplayCoordinator: ObservableObject {
     private func systemWillSleep() {
         log.log(.info, "System going to sleep — suspending modules")
         debounceTask?.cancel()
+        // Cleared as well as cancelled: `systemDidWake` takes a task still
+        // being there to mean a settle is already under way.
         wakeTask?.cancel()
+        wakeTask = nil
         isSuspended = true
     }
 
@@ -120,8 +122,10 @@ final class DisplayCoordinator: ObservableObject {
             try? await Task.sleep(for: .seconds(self.wakeSettleDelay))
             guard !Task.isCancelled else { return }
             self.wakeTask = nil
-            self.isSuspended = false
+            // Displays first: lifting the suspension is what lets modules
+            // draw again, and they must draw on the layout as it is now.
             self.publishTopology(reason: "wake settled", force: true)
+            self.isSuspended = false
         }
     }
 
@@ -137,10 +141,5 @@ final class DisplayCoordinator: ObservableObject {
         }
         log.log(.info, "Topology updated (\(reason)) — \(fresh.summary)")
         topology = fresh
-    }
-
-    /// Force a reconcile pass without waiting for a system event.
-    func refresh(reason: String) {
-        publishTopology(reason: reason, force: true)
     }
 }

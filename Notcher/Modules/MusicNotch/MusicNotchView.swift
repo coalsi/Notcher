@@ -2,81 +2,81 @@
 //  MusicNotchView.swift
 //  Notcher
 //
-//  Now-playing content rendered inside the notch.
+//  The Music widget's content inside a notch: artwork, then title and artist.
 //
 
 import SwiftUI
 
 struct MusicNotchView: View {
-    @ObservedObject var manager: NowPlayingManager
+    @ObservedObject var nowPlaying: NowPlaying
     @ObservedObject var settings: MusicNotchSettings
+    @ObservedObject var config: DisplayConfig
 
-    private var preset: MusicSizePreset { settings.sizePreset }
+    private var size: NotchSize { config.size }
+
+    /// Gap between the artwork and the text. Part of the widget's width.
+    static let artworkGap: CGFloat = 8
+
+    /// Width the widget needs: artwork, gap, and a fixed-width text column.
+    static func contentWidth(_ size: NotchSize) -> CGFloat {
+        size.artworkSize + artworkGap + size.musicTextWidth
+    }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Self.artworkGap) {
             artworkView
-
             trackInfo
-
-            if settings.textAlignment == .leading {
-                Spacer(minLength: 0)
-            }
+                .frame(width: size.musicTextWidth, alignment: settings.textAlignment.alignment)
         }
-        .padding(.horizontal, preset.horizontalPadding)
-        .padding(.bottom, preset.bottomPadding)
-        .opacity(manager.isPlaying ? 1.0 : 0.5)
-        .animation(.easeInOut(duration: 0.3), value: manager.title)
-        .animation(.easeInOut(duration: 0.2), value: manager.isPlaying)
+        .opacity(nowPlaying.isPlaying ? 1.0 : 0.5)
+        .animation(.easeInOut(duration: 0.3), value: nowPlaying.title)
+        .animation(.easeInOut(duration: 0.2), value: nowPlaying.isPlaying)
     }
 
     @ViewBuilder
     private var artworkView: some View {
         Group {
-            if let artwork = manager.artwork {
+            if let artwork = nowPlaying.artwork {
                 Image(nsImage: artwork)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
             } else {
-                RoundedRectangle(cornerRadius: preset.artworkCornerRadius, style: .continuous)
+                RoundedRectangle(cornerRadius: size.artworkCornerRadius, style: .continuous)
                     .fill(.white.opacity(0.2))
                     .overlay {
                         Image(systemName: "music.note")
-                            .font(.system(size: preset.artworkSize * 0.44))
+                            .font(.system(size: size.artworkSize * 0.44))
                             .foregroundColor(.white.opacity(0.5))
                     }
             }
         }
-        .frame(width: preset.artworkSize, height: preset.artworkSize)
-        .clipShape(RoundedRectangle(cornerRadius: preset.artworkCornerRadius, style: .continuous))
-        .transition(.opacity)
+        .frame(width: size.artworkSize, height: size.artworkSize)
+        .clipShape(RoundedRectangle(cornerRadius: size.artworkCornerRadius, style: .continuous))
     }
 
     @ViewBuilder
     private var trackInfo: some View {
-        if let title = manager.title {
+        if let title = nowPlaying.title {
             VStack(alignment: settings.textAlignment.horizontalAlignment, spacing: 2) {
                 Text(title)
-                    .font(.system(size: preset.titleFontSize, weight: .semibold, design: .rounded))
+                    .font(.system(size: size.musicTitleFontSize, weight: .semibold, design: .rounded))
                     .foregroundColor(.white)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: settings.textAlignment.alignment)
 
-                if let artist = manager.artist {
+                if let artist = nowPlaying.artist {
                     Text(artist)
-                        .font(.system(size: preset.artistFontSize, weight: .regular, design: .rounded))
+                        .font(.system(size: size.musicArtistFontSize, weight: .regular, design: .rounded))
                         .foregroundColor(.white.opacity(0.7))
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(maxWidth: .infinity, alignment: settings.textAlignment.alignment)
                 }
             }
         } else {
             Text("Not playing")
-                .font(.system(size: preset.artistFontSize + 1, weight: .medium, design: .rounded))
+                .font(.system(size: size.musicArtistFontSize + 1, weight: .medium, design: .rounded))
                 .foregroundColor(.white.opacity(0.5))
-                .frame(maxWidth: .infinity, alignment: settings.textAlignment.alignment)
+                .lineLimit(1)
         }
     }
 }

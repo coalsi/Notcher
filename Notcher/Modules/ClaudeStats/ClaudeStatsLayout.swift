@@ -2,11 +2,9 @@
 //  ClaudeStatsLayout.swift
 //  Notcher
 //
-//  Decides what the Claude notch shows and how wide it needs to be.
-//
-//  The view and the window controller must agree exactly: if the window is
-//  narrower than what the view draws, the content is clipped. Both read this
-//  one type rather than each re-deriving the answer, so they cannot drift.
+//  Decides what the Claude widget shows and how much room it needs. The view
+//  and the notch host both read this one type rather than each re-deriving the
+//  answer, so the space reserved always matches what is drawn.
 //
 
 import SwiftUI
@@ -14,14 +12,21 @@ import AppKit
 
 @MainActor
 struct ClaudeStatsLayout {
-    let preset: ClaudeStatsSizePreset
+    let size: NotchSize
     /// Limits to draw, in reading order.
     let limits: [UsageLimit]
     /// Credit spend, present only when there is some to show.
     let spend: CreditSpend?
+    /// Whether the sideways title is drawn.
+    let showTitle: Bool
+    let showBars: Bool
+    let showResetTime: Bool
 
-    init(usage: ClaudeUsageData, settings: ClaudeStatsSettings) {
-        preset = settings.sizePreset
+    init(usage: ClaudeUsageData, settings: ClaudeStatsSettings, size: NotchSize, showTitle: Bool) {
+        self.size = size
+        self.showTitle = showTitle
+        showBars = settings.showBars
+        showResetTime = settings.showResetTime
 
         var visible: [UsageLimit] = []
         if settings.showSession, let session = usage.session {
@@ -39,6 +44,14 @@ struct ClaudeStatsLayout {
         spend = usage.spend.flatMap { $0.hasSpend ? $0 : nil }
     }
 
+    /// Runs sideways up the widget's left edge.
+    static let title = "Claude"
+
+    /// Height of the widget's columns.
+    var contentHeight: CGFloat { size.statBlockHeight(bar: showBars, footer: showResetTime) }
+
+    private var titleWidth: CGFloat { showTitle ? size.sideTitleAllowance : 0 }
+
     var showsCredits: Bool { spend != nil }
 
     /// Width the credits column needs, measured from the strings it will
@@ -51,10 +64,10 @@ struct ClaudeStatsLayout {
     var creditsWidth: CGFloat {
         guard let spend else { return 0 }
 
-        let heading = Self.textWidth("CREDITS", size: preset.creditsLabelSize, weight: .semibold)
+        let heading = Self.textWidth("CREDITS", size: size.creditsLabelSize, weight: .semibold)
             + Self.headingTracking * 7
-        let amount = Self.textWidth(spend.usedText, size: preset.creditsValueSize, weight: .bold)
-        let detail = Self.textWidth(spend.capText, size: preset.creditsDetailSize, weight: .regular)
+        let amount = Self.textWidth(spend.usedText, size: size.creditsValueSize, weight: .bold)
+        let detail = Self.textWidth(spend.capText, size: size.creditsDetailSize, weight: .regular)
 
         // Rounded-design digits run a little wider than the system face used to
         // measure, so allow a couple of points rather than risk truncation.
@@ -70,23 +83,29 @@ struct ClaudeStatsLayout {
 
     var isEmpty: Bool { limits.isEmpty && spend == nil }
 
-    /// Width the notch body needs to draw this content without clipping.
+    /// Width the widget needs, excluding the notch's own edge insets.
     ///
-    /// Counted the same way the view lays it out: logo, one fixed-width column
-    /// per limit, then an optional divider and credits column, with `statSpacing`
-    /// between every pair and `edgeInset` at each end.
-    var requiredWidth: CGFloat {
-        var columns = 1 + limits.count            // logo + one per limit
-        var width = preset.artworkSize + CGFloat(limits.count) * preset.columnWidth
+    /// Counted the same way the view lays it out: one fixed-width column per
+    /// limit, then an optional divider and credits column, with `statSpacing`
+    /// between every pair, after the sideways title.
+    var contentWidth: CGFloat {
+        guard !isEmpty else { return Self.placeholderWidth(size) + titleWidth }
+
+        var items = limits.count
+        var width = CGFloat(limits.count) * size.columnWidth
 
         if showsCredits {
-            columns += 2                          // divider + credits column
-            width += Self.dividerWidth + creditsWidth
+            items += limits.isEmpty ? 1 : 2       // credits column, plus a divider when it follows limits
+            width += creditsWidth + (limits.isEmpty ? 0 : Self.dividerWidth)
         }
 
-        width += preset.statSpacing * CGFloat(max(columns - 1, 0))
-        width += preset.edgeInset * 2
-        return width
+        return width + size.statSpacing * CGFloat(max(items - 1, 0)) + titleWidth
+    }
+
+    /// Room for a short message beside the title, used while signed out or
+    /// before the first usage data arrives.
+    static func placeholderWidth(_ size: NotchSize) -> CGFloat {
+        size.columnWidth * 1.6
     }
 
     static let dividerWidth: CGFloat = 1

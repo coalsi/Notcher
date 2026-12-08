@@ -31,7 +31,7 @@ final class ModuleRegistry: ObservableObject {
 
     func register(_ module: Module) {
         modules.append(module)
-        log.log(.info, "Registered \(module.name) [\(module.category.rawValue)] enabled=\(module.isEnabled)")
+        log.log(.info, "Registered \(module.name) on \(module.enabledDisplays.count) display(s)")
     }
 
     /// Subscribe to the coordinator and run the first reconcile pass.
@@ -45,7 +45,6 @@ final class ModuleRegistry: ObservableObject {
             }
             .store(in: &cancellables)
 
-        resolveDisplayConflicts(coordinator.topology)
         reconcileAll(
             topology: coordinator.topology,
             suspended: coordinator.isSuspended,
@@ -53,86 +52,56 @@ final class ModuleRegistry: ObservableObject {
         )
     }
 
-    var notchModules: [Module] { modules.filter { $0.category == .notch } }
-    var effectModules: [Module] { modules.filter { $0.category == .effect } }
+    /// The modules that are widgets in a notch.
+    var notchWidgets: [NotchModule] { modules.compactMap { $0 as? NotchModule } }
 
     // MARK: - Reconciliation
 
-    /// Coalesce reconcile requests so a burst of settings changes produces one pass.
     func moduleDidChange(_ module: Module) {
+        requestReconcile(reason: "\(module.name) changed")
+    }
+
+    /// Coalesce reconcile requests so a burst of settings changes produces one pass.
+    func requestReconcile(reason: String) {
         pendingReconcile?.cancel()
         pendingReconcile = Task { [weak self] in
             // Yield so a batch of synchronous property writes settles first.
             await Task.yield()
             guard !Task.isCancelled, let self else { return }
             self.pendingReconcile = nil
-            self.resolveDisplayConflicts(self.coordinator.topology)
             self.reconcileAll(
                 topology: self.coordinator.topology,
                 suspended: self.coordinator.isSuspended,
-                reason: "\(module.name) changed"
+                reason: reason
             )
         }
     }
 
     private func reconcileAll(topology: DisplayTopology, suspended: Bool, reason: String) {
         log.log(.debug, "Reconciling \(modules.count) modules (\(reason))")
-        for module in modules {
+        // Most modules own their windows. Notch widgets do not: the host
+        // manager lays out whichever of them share each display.
+        for module in modules where !(module is NotchModule) {
             module.reconcile(topology, suspended: suspended)
         }
+        NotchHostManager.shared.reconcile(notchWidgets, topology: topology, suspended: suspended)
         // No objectWillChange here. Each module publishes its own state and the
         // menu observes modules directly; emitting from inside a reconcile that
         // may itself run during a view update triggers SwiftUI's "publishing
         // changes from within view updates" warning.
     }
 
-    /// Enforce "at most one notch module per display".
-    ///
-    /// Runs before reconcile so the losing module is already disabled by the
-    /// time windows are placed — two notches never briefly overlap.
-    private func resolveDisplayConflicts(_ topology: DisplayTopology) {
-        var claimed: [CGDirectDisplayID: Module] = [:]
-
-        for module in notchModules where module.isEnabled {
-            guard let notch = module as? NotchModule else { continue }
-            let displayID = notch.assignedDisplayID
-
-            if let existing = claimed[displayID] {
-                log.log(.warn, "\(notch.name) disabled — \(existing.name) already occupies display \(displayID)")
-                notch.setEnabled(false, notify: false)
-            } else {
-                claimed[displayID] = notch
-            }
-        }
-        _ = topology
-    }
-
     // MARK: - User actions
 
-    /// Toggle a module, moving conflicting notch modules out of the way.
-    func toggle(_ module: Module) {
-        if module.isEnabled {
-            module.setEnabled(false)
-            return
-        }
-
-        // Turning on a notch module evicts whatever holds that display.
-        if let notch = module as? NotchModule {
-            for other in notchModules where other !== notch && other.isEnabled {
-                guard let otherNotch = other as? NotchModule,
-                      otherNotch.assignedDisplayID == notch.assignedDisplayID else { continue }
-                log.log(.info, "Turning off \(other.name) to make room for \(notch.name)")
-                otherNotch.setEnabled(false, notify: false)
-            }
-        }
-
-        module.setEnabled(true)
+    /// Switch a module on or off for one display. Widgets enabled on the same
+    /// display share its notch, so turning one on never turns another off.
+    func toggle(_ module: Module, on display: String) {
+        module.setEnabled(!module.isEnabled(on: display), on: display)
     }
-
-    func isActive(_ module: Module) -> Bool { module.isEnabled }
 
     /// Close every window. Called on termination.
     func teardownAll() {
         for module in modules { module.teardown() }
+        NotchHostManager.shared.dismissAll(notchWidgets)
     }
 }
