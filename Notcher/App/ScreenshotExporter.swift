@@ -104,6 +104,8 @@ enum ScreenshotExporter {
                     settings.showSwapLine = false
                 } else if let claude = module as? ClaudeStatsModule {
                     claude.settings(for: compact).showResetTime = false
+                } else if let codex = module as? CodexModule {
+                    codex.settings(for: compact).showResetTime = false
                 }
             }
             renderPreview("notch-compact.png", key: compact)

@@ -16,18 +16,6 @@
 import SwiftUI
 import Combine
 
-enum PacingDisplayMode: String, CaseIterable {
-    case hidden, arrowOnly, arrowWithTime
-
-    var displayName: String {
-        switch self {
-        case .hidden:        return "% Only"
-        case .arrowOnly:     return "% + Arrow"
-        case .arrowWithTime: return "% + Time + Arrow"
-        }
-    }
-}
-
 enum RefreshInterval: Int, CaseIterable {
     case oneMinute = 60
     case twoMinutes = 120

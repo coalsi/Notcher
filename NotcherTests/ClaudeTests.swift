@@ -215,6 +215,18 @@ private func limit(
         #expect(notStarted.pacing(now: now) == .onTrack)
     }
 
+    @Test func useWithinAPointOfAnEvenSpendIsOnTrack() {
+        // An hour into a week an even spend is 0.6%. Usage comes in whole
+        // percents, so 1% is as close to even as it can read.
+        let anHourIn = now.addingTimeInterval(7 * 86_400 - 3600)
+        #expect(limit(.weekly, percent: 1, resetsAt: anHourIn).pacing(now: now) == .onTrack)
+        #expect(limit(.weekly, percent: 3, resetsAt: anHourIn).pacing(now: now) == .wayAhead)
+
+        // Three hours in, even is 1.8%: 1% is no slower than it can be told.
+        let threeHoursIn = now.addingTimeInterval(7 * 86_400 - 3 * 3600)
+        #expect(limit(.weekly, percent: 1, resetsAt: threeHoursIn).pacing(now: now) == .onTrack)
+    }
+
     @Test func aLimitOfUnknownLengthHasNoPacing() {
         let other = limit(.other("weekly_new"), percent: 50, resetsAt: now.addingTimeInterval(3600))
         #expect(other.pacing(now: now) == nil)

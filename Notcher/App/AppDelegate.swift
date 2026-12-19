@@ -75,6 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Migration.runPerDisplayIfNeeded(topology: DisplayCoordinator.shared.topology)
 
         registry.register(ClaudeStatsModule())
+        registry.register(CodexModule())
         registry.register(MusicNotchModule())
         registry.register(MemoryModule())
         registry.register(CornerRadiusModule())

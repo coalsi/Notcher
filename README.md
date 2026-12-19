@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/screenshots/notch.png" width="720" alt="The Notcher notch showing Claude usage, memory and running jobs">
+  <img src="docs/screenshots/notch.png" width="720" alt="The Notcher notch showing Claude and Codex usage, memory and running jobs">
 </p>
 
 <h1 align="center">Notcher</h1>
@@ -31,6 +31,11 @@ Your claude.ai usage limits, read from the same data the claude.ai usage page us
 Sign in with your claude.ai `sessionKey` cookie. It's kept in the macOS Keychain, and a rejected request never deletes it — Claude occasionally answers a valid key with a 401/403, and Notcher just backs off and retries.
 
 > Claude's usage endpoint isn't a public, documented API. It reports percentages, reset times and credit spend; it does **not** expose token counts.
+
+### Codex
+Your ChatGPT Codex usage limits, beside Claude's and drawn the same way: a percentage, a fill bar, a pacing arrow and the time until reset, for the weekly limit and, on plans that have one, the 5-hour limit.
+
+There is nothing to sign in to. Codex writes the state of your limits into its session files under `~/.codex/sessions` after every reply, and Notcher reads those records — only those lines, never your conversations and never Codex's sign-in file — without contacting OpenAI. The numbers are therefore as fresh as Codex's last reply on this Mac: use on another device shows up after the next one here.
 
 ### Memory
 Memory in use, swap, disk space, the apps using the most memory, and the local AI jobs running on this Mac (ComfyUI, Ollama, llama.cpp, MLX, training and voice tools). Each job shows whether it is working or idle and for how long, with a **Stop** button — two clicks, "Stop" then "Sure?" — and a button that opens the job's own page.
@@ -127,12 +132,14 @@ Notcher/
 │               settings, logging
 ├── Modules/
 │   ├── ClaudeStats/
+│   ├── Codex/
 │   ├── Memory/
 │   ├── MusicNotch/
 │   ├── CornerRadius/
 │   └── Dock/
 ├── Services/   Now playing, shared by the Music widget and the dock
-└── UI/         Fixed-size menu with sliding pages, shared controls
+└── UI/         Fixed-size menu with sliding pages, shared controls, the
+                usage-limit column Claude and Codex both draw
 NotcherTests/   Unit tests (Swift Testing)
 ```
 

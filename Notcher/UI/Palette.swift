@@ -19,6 +19,8 @@ extension Color {
     static let notchAlert = Color(red: 0.90, green: 0.40, blue: 0.35)
     /// Claude's own colour, for its usage running ahead of pace.
     static let notchCoral = Color(red: 0.85, green: 0.47, blue: 0.34)
+    /// Codex's title, to tell its columns from Claude's beside them.
+    static let notchSky = Color(red: 0.55, green: 0.70, blue: 0.95)
 
     /// Teal while comfortable, amber when high, red when nearly full.
     static func severity(_ fraction: Double, high: Double, critical: Double) -> Color {

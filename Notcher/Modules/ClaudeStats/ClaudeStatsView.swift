@@ -12,34 +12,6 @@
 
 import SwiftUI
 
-/// One usage limit, drawn with the shared stat column.
-struct LimitColumn: View {
-    let limit: UsageLimit
-    let size: NotchSize
-    let showBar: Bool
-    let showResetTime: Bool
-    let pacingMode: PacingDisplayMode
-
-    var body: some View {
-        let pacing = pacingMode != .hidden ? limit.pacing() : nil
-
-        NotchStatColumn(
-            label: limit.label,
-            value: "\(Int(limit.percent.rounded()))%",
-            valueColor: limit.severity.color,
-            accessory: pacing?.arrow,
-            accessoryColor: pacing?.color ?? .clear,
-            barFraction: showBar ? limit.percent / 100 : nil,
-            barColor: limit.severity.color,
-            hasBarRow: showBar,
-            detail: pacingMode == .arrowWithTime ? limit.timeRemainingText() : nil,
-            footnote: showResetTime ? limit.resetClockText() : nil,
-            hasFooterRow: showResetTime,
-            size: size
-        )
-    }
-}
-
 struct ClaudeStatsView: View {
     @ObservedObject var manager: ClaudeUsageManager
     @ObservedObject var settings: ClaudeStatsSettings
